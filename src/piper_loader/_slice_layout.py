@@ -1,15 +1,13 @@
-"""Slice layout inference, quantized column alignment, tier grouping, and VRAM budget math."""
+"""Pure slice layout inference, quantized column alignment, and zero-copy view construction."""
 
 from __future__ import annotations
 
-import itertools
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
 import torch
-from piper_kernels.cache import slot_directory_storage_specs
 from piper_kernels.weights import QuantizedWeight
 
 from ._packing import (
@@ -20,52 +18,46 @@ from ._packing import (
     build_strided_view,
     require_nonnegative_int,
 )
+from ._quantized import build_quantized_metadata_key
 from .checkpoint import (
     CheckpointValue,
     FileTensor,
     QuantizedWeightSpec,
     WeightSource,
-    _read_limited_cpu_slot,
+    _read_limited_cpu_field,
 )
 
-DEFAULT_TIER_TOLERANCE = 0.15
-
 SliceTarget = tuple[str, tuple[ParameterTarget, ...], tuple[int, ...], torch.dtype]
-SliceEntry = tuple[str, str, tuple[str, ...], tuple[ParameterTarget, ...], torch.Tensor, CheckpointValue | None]
 
 
-def _compute_slot_directory_bytes(
-    num_slices: int,
-    num_resident: int,
-    num_scratch: int,
-    *,
-    has_slice_tier: bool = False,
-    num_tiers: int = 1,
-) -> int:
-    specs = slot_directory_storage_specs(
-        num_items=num_slices, num_resident=num_resident, num_scratch=num_scratch, policy="ewma"
-    )
-    base = sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs.tensors.values())
-    tier_bytes = (num_slices * 4 if has_slice_tier else 0) + (8 * num_tiers if num_tiers > 1 else 0)
-    return base + tier_bytes
+@dataclass(frozen=True)
+class BoundSliceWeight:
+    """Immutable descriptor for one weight column bound to an `offload_slices` module."""
+
+    full_name: str
+    relative_name: str
+    alias_names: tuple[str, ...]
+    targets: tuple[ParameterTarget, ...]
+    current_tensor: torch.Tensor
+    source: CheckpointValue | None
 
 
 @dataclass(frozen=True)
 class _QuantizedProjectionLayout:
-    """Packed metadata + optional variable-byte arena layout for one `QuantizedWeight` field."""
+    """Packed metadata + optional variable-byte slab layout for one `QuantizedWeight` field."""
 
     name: str
     weight_type: type[QuantizedWeight]
     metadata: Mapping[str, object]
-    fixed_slot_fields: tuple[tuple[str, PackedField], ...]
-    variable_slots: tuple[tuple[str, str, int], ...]  # (payload_slot, offset_slot, table_index)
+    fixed_fields: tuple[tuple[str, PackedField], ...]
+    variable_fields: tuple[tuple[str, str, int], ...]  # (payload_field, offset_field, table_index)
 
 
 @dataclass(frozen=True)
 class SliceLayout:
     """Inferred packed layout across plain and `QuantizedWeight` fields for an `offload_slices` loader."""
 
-    entries: tuple[PackedField | _QuantizedProjectionLayout, ...]
+    fields: tuple[PackedField | _QuantizedProjectionLayout, ...]
     record_stride_bytes: int
     num_offset_tables: int
 
@@ -80,55 +72,11 @@ class ValidatedSlice:
 
 
 @dataclass(frozen=True)
-class _TierSpec:
-    slice_ids: tuple[int, ...]
-    payload_stride_bytes: tuple[int, ...]
-    always_resident: bool = False
-    resident_payload_bytes: int = 0
-
-    @property
-    def num_slices(self) -> int:
-        return len(self.slice_ids)
-
-    @property
-    def total_payload_bytes(self) -> int:
-        return sum(self.payload_stride_bytes)
-
-
-@dataclass(frozen=True)
 class SliceModuleSpan:
     slice_offset: int
     num_slices: int
     num_offloadable: int
     aliases: tuple[tuple[str, str], ...] = ()  # (alias_relative_name, canonical_relative_name)
-
-
-@dataclass(frozen=True)
-class SliceBudgetConfig:
-    """Immutable sizing parameters and precomputed residency bounds for a `SliceLoader`."""
-
-    num_slices: int
-    layout: SliceLayout
-    tiers: tuple[_TierSpec, ...]
-    max_active: int
-    max_control_slices: int
-    mailbox_control_bytes: int
-    directory_slot_bytes: int
-    full_vram_bytes: int
-    base_tier_num_resident: tuple[int, ...]
-    min_vram_bytes: int
-
-    @property
-    def has_slice_tier(self) -> bool:
-        return len(self.tiers) > 1 or any(tier.always_resident for tier in self.tiers)
-
-    @property
-    def rebalanceable_tier_indices(self) -> tuple[int, ...]:
-        return tuple(
-            index
-            for index, tier in enumerate(self.tiers)
-            if not tier.always_resident and self.base_tier_num_resident[index] < tier.num_slices
-        )
 
 
 def _require_plain(value: object, label: str) -> WeightSource:
@@ -146,9 +94,10 @@ def _normalize_quantized(value: object, label: str) -> QuantizedWeightSpec:
         raise TypeError(
             f"{label} expected QuantizedWeightSpec or QuantizedWeight; got {type(value).__name__}."
         )
-    if value.needs_transcode:
+    active_type = value.resolved_active_type
+    if active_type is not value.weight_type:
         raise ValueError(
-            f"{label} specifies active_type={value.resolved_active_type.__name__} != "
+            f"{label} specifies active_type={active_type.__name__} != "
             f"weight_type={value.weight_type.__name__}; offload_slices wraps weights zero-copy."
         )
     return value
@@ -166,7 +115,12 @@ def _infer_plain_field(name: str, sources: Sequence[WeightSource], offset: int) 
             )
         if shape != first_shape:
             same = False
-            if first_dtype is not torch.uint8 or len(first_shape) != 1 or len(shape) != 1 or shape[0] <= 0:
+            if (
+                first_dtype is not torch.uint8
+                or len(first_shape) != 1
+                or len(shape) != 1
+                or shape[0] <= 0
+            ):
                 raise ValueError(
                     f"Field {name!r} has inconsistent shapes (first={first_shape}, dtype={first_dtype}); "
                     "only 1-D uint8 fields may vary in byte length."
@@ -179,42 +133,44 @@ def _infer_plain_field(name: str, sources: Sequence[WeightSource], offset: int) 
 
 
 def _wrap_quantized_slab(
-    byte_slab: torch.Tensor,
+    byte_buffer: torch.Tensor,
     projection: _QuantizedProjectionLayout,
     *,
-    payload_arenas: Sequence[torch.Tensor] = (),
+    payload_slabs: Sequence[torch.Tensor] = (),
     slot_offsets: Sequence[torch.Tensor] = (),
 ) -> QuantizedWeight:
     tensors: dict[str, torch.Tensor] = {
-        slot_name: build_strided_view(byte_slab, field_spec)
-        for slot_name, field_spec in projection.fixed_slot_fields
+        field_name: build_strided_view(byte_buffer, field_spec)
+        for field_name, field_spec in projection.fixed_fields
     }
-    if projection.variable_slots:
-        if not payload_arenas or not slot_offsets:
-            raise ValueError(f"Projection {projection.name!r} requires payload_arenas and slot_offsets.")
-        for payload_slot, offset_slot, table_index in projection.variable_slots:
-            tensors[payload_slot] = payload_arenas[table_index]
-            tensors[offset_slot] = slot_offsets[table_index]
+    if projection.variable_fields:
+        if not payload_slabs or not slot_offsets:
+            raise ValueError(
+                f"Projection {projection.name!r} requires payload_slabs and slot_offsets."
+            )
+        for payload_field, offset_field, table_index in projection.variable_fields:
+            tensors[payload_field] = payload_slabs[table_index]
+            tensors[offset_field] = slot_offsets[table_index]
     return projection.weight_type.from_storage(tensors, projection.metadata)
 
 
 def build_weight_views(
-    byte_slab: torch.Tensor,
+    byte_buffer: torch.Tensor,
     layout: SliceLayout,
     *,
-    payload_arenas: Sequence[torch.Tensor] = (),
+    payload_slabs: Sequence[torch.Tensor] = (),
     slot_offsets: Sequence[torch.Tensor] = (),
 ) -> Mapping[str, torch.Tensor]:
     return MappingProxyType(
         {
-            entry.name: (
-                build_strided_view(byte_slab, entry)
-                if isinstance(entry, PackedField)
+            field_spec.name: (
+                build_strided_view(byte_buffer, field_spec)
+                if isinstance(field_spec, PackedField)
                 else _wrap_quantized_slab(
-                    byte_slab, entry, payload_arenas=payload_arenas, slot_offsets=slot_offsets
+                    byte_buffer, field_spec, payload_slabs=payload_slabs, slot_offsets=slot_offsets
                 )
             )
-            for entry in layout.entries
+            for field_spec in layout.fields
         }
     )
 
@@ -225,37 +181,43 @@ def _validate_quantized_column_slices(
     metadata: dict[str, object],
     specs: Sequence[QuantizedWeightSpec],
     fixed_fields: Sequence[tuple[str, PackedField]],
-    variable_slots: Sequence[tuple[str, str, int]],
+    variable_fields: Sequence[tuple[str, str, int]],
 ) -> None:
     cpu_names = tuple(weight_type.cpu_validated_slots)
-    if not (variable_slots or cpu_names):
+    if not (variable_fields or cpu_names):
         return
     with torch.inference_mode(False):
         fixed_meta = {
-            slot_name: torch.empty(field_spec.shape, dtype=field_spec.dtype, device="meta")
-            for slot_name, field_spec in fixed_fields
+            field_name: torch.empty(field_spec.shape, dtype=field_spec.dtype, device="meta")
+            for field_name, field_spec in fixed_fields
         }
     shells: dict[tuple[int, ...], QuantizedWeight] = {}
     for spec in specs:
-        variable_lengths = tuple(spec.storage[payload_slot].nbytes for payload_slot, _, _ in variable_slots)
+        variable_lengths = tuple(
+            spec.storage[payload_field].nbytes for payload_field, _, _ in variable_fields
+        )
         shell = shells.get(variable_lengths)
         if shell is None:
             with torch.inference_mode(False):
                 meta_tensors = dict(fixed_meta)
-                for (payload_slot, _, _), length in zip(variable_slots, variable_lengths, strict=True):
-                    meta_tensors[payload_slot] = torch.empty((length,), dtype=torch.uint8, device="meta")
+                for (payload_field, _, _), length in zip(
+                    variable_fields, variable_lengths, strict=True
+                ):
+                    meta_tensors[payload_field] = torch.empty(
+                        (length,), dtype=torch.uint8, device="meta"
+                    )
                 shell = weight_type.from_storage(meta_tensors, metadata)
             shells[variable_lengths] = shell
         if cpu_names:
-            cpu_slots = {
-                slot_name: _read_limited_cpu_slot(
-                    spec.storage[slot_name], f"{name}.{slot_name}", require_frozen_cpu=True
+            cpu_fields = {
+                field_name: _read_limited_cpu_field(
+                    spec.storage[field_name], f"{name}.{field_name}", require_frozen_cpu=True
                 )
-                for slot_name in cpu_names
-                if slot_name in spec.storage
+                for field_name in cpu_names
+                if field_name in spec.storage
             }
-            if cpu_slots:
-                shell.validate_cpu_slots(cpu_slots)
+            if cpu_fields:
+                shell.validate_cpu_slots(cpu_fields)
 
 
 def _align_quantized_column(
@@ -263,7 +225,10 @@ def _align_quantized_column(
 ) -> list[QuantizedWeightSpec]:
     """Validate format/metadata parity and auto-align mixed storage layouts."""
     weight_type, metadata = specs[0].weight_type, dict(specs[0].metadata)
-    if not (isinstance(weight_type, type) and issubclass(weight_type, QuantizedWeight)) or not specs[0].storage:
+    if (
+        not (isinstance(weight_type, type) and issubclass(weight_type, QuantizedWeight))
+        or not specs[0].storage
+    ):
         raise TypeError(
             f"Projection {name!r} must use a QuantizedWeight subclass with non-empty storage."
         )
@@ -273,7 +238,11 @@ def _align_quantized_column(
 
     variable_map = dict(weight_type.variable_storage_slots)
     target = next(
-        (spec for spec in specs if any(sn in variable_map and len(spec.storage[sn].shape) == 1 for sn in spec.storage)),
+        (
+            spec
+            for spec in specs
+            if any(sn in variable_map and len(spec.storage[sn].shape) == 1 for sn in spec.storage)
+        ),
         specs[0],
     )
     target_keys = target.storage.keys()
@@ -304,34 +273,36 @@ def _process_quantized_column(
     aligned = _align_quantized_column(name, specs)
     weight_type = aligned[0].weight_type
     metadata = dict(aligned[0].metadata)
-    slot_keys = tuple(aligned[0].storage)
+    field_keys = tuple(aligned[0].storage)
 
     variable_map = dict(weight_type.variable_storage_slots)
     fixed_fields: list[tuple[str, PackedField]] = []
-    variable_slots: list[tuple[str, str, int]] = []
-    for slot_name in slot_keys:
-        column = [spec.storage[slot_name] for spec in aligned]
-        if slot_name in variable_map and len(column[0].shape) == 1:
+    variable_fields: list[tuple[str, str, int]] = []
+    for field_name in field_keys:
+        column = [spec.storage[field_name] for spec in aligned]
+        if field_name in variable_map and len(column[0].shape) == 1:
             for index, source in enumerate(column):
                 dtype, shape = source.dtype, tuple(source.shape)
                 if dtype is not torch.uint8 or len(shape) != 1 or shape[0] <= 0:
                     raise ValueError(
-                        f"Item {index} variable slot {name}.{slot_name!r} must be non-empty 1-D uint8."
+                        f"Item {index} variable field {name}.{field_name!r} must be non-empty 1-D uint8."
                     )
-            variable_slots.append((slot_name, variable_map[slot_name], num_tables))
+            variable_fields.append((field_name, variable_map[field_name], num_tables))
             num_tables += 1
             for index, source in enumerate(column):
                 slice_variables[index].append(source)
         else:
-            field_spec = _infer_plain_field(f"{name}.{slot_name}", column, offset)
-            fixed_fields.append((slot_name, field_spec))
+            field_spec = _infer_plain_field(f"{name}.{field_name}", column, offset)
+            fixed_fields.append((field_name, field_spec))
             offset = align_up(offset + field_spec.field_bytes)
             for index, source in enumerate(column):
                 slice_fixed[index].append((field_spec.offset, source))
 
-    _validate_quantized_column_slices(name, weight_type, metadata, aligned, fixed_fields, variable_slots)
+    _validate_quantized_column_slices(
+        name, weight_type, metadata, aligned, fixed_fields, variable_fields
+    )
     layout = _QuantizedProjectionLayout(
-        name, weight_type, MappingProxyType(metadata), tuple(fixed_fields), tuple(variable_slots)
+        name, weight_type, MappingProxyType(metadata), tuple(fixed_fields), tuple(variable_fields)
     )
     return layout, offset, num_tables
 
@@ -345,16 +316,16 @@ def _infer_and_validate_slices(
     first_keys = tuple(slices[0].keys())
     if not first_keys:
         raise ValueError("Slice mappings must contain at least one field.")
-    for index, entry in enumerate(slices[1:], start=1):
-        if entry.keys() != slices[0].keys():
+    for index, slice_map in enumerate(slices[1:], start=1):
+        if slice_map.keys() != slices[0].keys():
             raise ValueError(
-                f"Item {index} field keys {sorted(entry)} != item 0 keys {sorted(first_keys)}."
+                f"Item {index} field keys {sorted(slice_map)} != item 0 keys {sorted(first_keys)}."
             )
 
     num_slices = len(slices)
     slice_fixed: list[list[tuple[int, WeightSource]]] = [[] for _ in range(num_slices)]
     slice_variables: list[list[WeightSource]] = [[] for _ in range(num_slices)]
-    entries: list[PackedField | _QuantizedProjectionLayout] = []
+    fields: list[PackedField | _QuantizedProjectionLayout] = []
     offset = 0
     num_tables = 0
 
@@ -363,28 +334,31 @@ def _infer_and_validate_slices(
             raise ValueError(f"Field name must be a non-empty str; got {name!r}.")
         if isinstance(slices[0][name], (QuantizedWeightSpec, QuantizedWeight)):
             specs = [
-                _normalize_quantized(entry[name], f"Item {index} field {name!r}")
-                for index, entry in enumerate(slices)
+                _normalize_quantized(slice_map[name], f"Item {index} field {name!r}")
+                for index, slice_map in enumerate(slices)
             ]
             projection, offset, num_tables = _process_quantized_column(
                 name, specs, offset, num_tables, slice_fixed, slice_variables
             )
-            entries.append(projection)
+            fields.append(projection)
         else:
-            plains = [_require_plain(entry[name], f"Item {index} field {name!r}") for index, entry in enumerate(slices)]
+            plains = [
+                _require_plain(slice_map[name], f"Item {index} field {name!r}")
+                for index, slice_map in enumerate(slices)
+            ]
             field_spec = _infer_plain_field(name, plains, offset)
             offset = align_up(offset + field_spec.field_bytes)
             for index, source in enumerate(plains):
                 slice_fixed[index].append((field_spec.offset, source))
-            entries.append(field_spec)
+            fields.append(field_spec)
 
     stride_bytes = max(FIELD_ALIGNMENT, align_up(offset))
-    layout = SliceLayout(tuple(entries), stride_bytes, num_tables)
+    layout = SliceLayout(tuple(fields), stride_bytes, num_tables)
     with torch.inference_mode(False):
         build_weight_views(
             torch.empty((2, stride_bytes), dtype=torch.uint8, device="meta"),
             layout,
-            payload_arenas=tuple(
+            payload_slabs=tuple(
                 torch.empty((256,), dtype=torch.uint8, device="meta") for _ in range(num_tables)
             ),
             slot_offsets=tuple(
@@ -436,113 +410,36 @@ def _unbind_slice_source(
 
 def build_layout_grouping_key(layout: SliceLayout) -> tuple[object, ...]:
     parts: list[object] = [layout.record_stride_bytes, layout.num_offset_tables]
-    for entry in layout.entries:
-        if isinstance(entry, PackedField):
-            parts.append(("plain", entry.name, entry.dtype, entry.shape, entry.offset))
+    for field_spec in layout.fields:
+        if isinstance(field_spec, PackedField):
+            parts.append(("plain", field_spec.name, field_spec.dtype, field_spec.shape, field_spec.offset))
         else:
-            assert isinstance(entry, _QuantizedProjectionLayout)
-            metadata = tuple(sorted((key, repr(value)) for key, value in entry.metadata.items()))
+            assert isinstance(field_spec, _QuantizedProjectionLayout)
+            metadata = build_quantized_metadata_key(field_spec.metadata)
             fixed = tuple(
-                (slot_name, field.dtype, field.shape, field.offset)
-                for slot_name, field in entry.fixed_slot_fields
+                (field_name, field.dtype, field.shape, field.offset)
+                for field_name, field in field_spec.fixed_fields
             )
             parts.append(
-                ("quantized", entry.name, entry.weight_type, metadata, fixed, entry.variable_slots)
+                (
+                    "quantized",
+                    field_spec.name,
+                    field_spec.weight_type,
+                    metadata,
+                    fixed,
+                    field_spec.variable_fields,
+                )
             )
     return tuple(parts)
 
 
-def group_tiers(
-    validated: Sequence[ValidatedSlice], *, tolerance: float, resident_ids: Sequence[int] = ()
-) -> tuple[_TierSpec, ...]:
-    resident_set = set(resident_ids)
-    exact_map: dict[tuple[int, ...], list[int]] = {}
-    for index, entry in enumerate(validated):
-        if index not in resident_set:
-            exact_map.setdefault(entry.payload_stride_bytes, []).append(index)
-    exact = tuple(
-        _TierSpec(tuple(exact_map[key]), key)
-        for key in sorted(exact_map, key=lambda strides: (sum(strides), strides))
-    )
-    if tolerance == 0.0 or len(exact) <= 1:
-        offloaded_tiers = exact
-    else:
-        buckets: list[tuple[list[int], list[int], list[int]]] = []
-        for tier in exact:
-            strides = tier.payload_stride_bytes
-            for bucket_ids, low, high in buckets:
-                next_low = [min(a, b) for a, b in zip(low, strides, strict=True)]
-                next_high = [max(a, b) for a, b in zip(high, strides, strict=True)]
-                if all(
-                    max_val - min_val <= min_val * tolerance
-                    for min_val, max_val in zip(next_low, next_high, strict=True)
-                ):
-                    bucket_ids.extend(tier.slice_ids)
-                    low[:], high[:] = next_low, next_high
-                    break
-            else:
-                buckets.append((list(tier.slice_ids), list(strides), list(strides)))
-        offloaded_tiers = tuple(
-            sorted(
-                (_TierSpec(tuple(sorted(bucket_ids)), tuple(high)) for bucket_ids, _, high in buckets),
-                key=lambda tier: (tier.total_payload_bytes, tier.payload_stride_bytes, tier.slice_ids),
-            )
-        )
-    if not resident_ids:
-        return offloaded_tiers
-    resident = tuple(sorted(resident_ids))
-    resident_bytes = sum(sum(validated[index].payload_stride_bytes) for index in resident)
-    return (
-        *offloaded_tiers,
-        _TierSpec(resident, (), always_resident=True, resident_payload_bytes=resident_bytes),
-    )
-
-
-def compute_scratch_stride_bytes(
-    tiers: Sequence[_TierSpec], tier_num_resident: Sequence[int], num_tables: int
-) -> tuple[int, ...]:
-    return tuple(
-        max(
-            (
-                tier.payload_stride_bytes[table_index]
-                for tier, num_resident in zip(tiers, tier_num_resident, strict=True)
-                if num_resident < tier.num_slices
-            ),
-            default=0,
-        )
-        for table_index in range(num_tables)
-    )
-
-
-def pack_device_offsets(
-    tiers: Sequence[_TierSpec],
-    tier_num_resident: Sequence[int],
-    table_index: int,
-    *,
-    slice_payload_stride_bytes: Sequence[tuple[int, ...]],
-    num_tail_slots: int,
-    tail_stride_bytes: int,
-) -> tuple[tuple[int, ...], int]:
-    strides: list[int] = []
-    for tier, num_resident in zip(tiers, tier_num_resident, strict=True):
-        if num_resident > 0:
-            strides.extend(
-                (slice_payload_stride_bytes[slice_id][table_index] for slice_id in tier.slice_ids[:num_resident])
-                if tier.always_resident
-                else [tier.payload_stride_bytes[table_index]] * num_resident
-            )
-    strides.extend([tail_stride_bytes] * num_tail_slots)
-    offsets = list(itertools.accumulate(strides, initial=0))
-    return tuple(offsets[:-1]), offsets[-1]
-
-
 def validate_slice_module(
     slice_path: str,
-    entries: Sequence[SliceEntry],
+    bound_weights: Sequence[BoundSliceWeight],
     resident_slices: tuple[int, ...],
     parameter_names: set[str],
 ) -> tuple[SliceLayout, list[ValidatedSlice], tuple[SliceTarget, ...], tuple[tuple[str, str], ...]]:
-    if not entries:
+    if not bound_weights:
         raise ValueError(
             f"offload_slices module {slice_path!r} must have at least 1 bound weight in weights."
         )
@@ -550,19 +447,26 @@ def validate_slice_module(
     relative_targets: list[SliceTarget] = []
     aliases: list[tuple[str, str]] = []
     num_slices: int | None = None
-    for full_name, relative_name, alias_names, targets, tensor, source in entries:
-        unbound = _unbind_slice_source(full_name, source)
+    for bound in bound_weights:
+        unbound = _unbind_slice_source(bound.full_name, bound.source)
         if num_slices is None:
             num_slices = len(unbound)
         elif len(unbound) != num_slices:
             raise ValueError(
-                f"offload_slices module {slice_path!r} weight {full_name!r} has "
+                f"offload_slices module {slice_path!r} weight {bound.full_name!r} has "
                 f"{len(unbound)} slices != expected {num_slices}."
             )
-        per_field.append((relative_name, unbound))
-        relative_targets.append((relative_name, targets, tuple(tensor.shape), tensor.dtype))
-        aliases.extend((alias_name, relative_name) for alias_name in alias_names)
-        parameter_names.add(full_name)
+        per_field.append((bound.relative_name, unbound))
+        relative_targets.append(
+            (
+                bound.relative_name,
+                bound.targets,
+                tuple(bound.current_tensor.shape),
+                bound.current_tensor.dtype,
+            )
+        )
+        aliases.extend((alias_name, bound.relative_name) for alias_name in bound.alias_names)
+        parameter_names.add(bound.full_name)
     assert num_slices is not None
     for index in resident_slices:
         if index >= num_slices:
@@ -574,226 +478,3 @@ def validate_slice_module(
         [{relative: slices[index] for relative, slices in per_field} for index in range(num_slices)]
     )
     return layout, module_validated, tuple(relative_targets), tuple(aliases)
-
-
-def _compute_offload_vram_bytes(
-    num_slices: int,
-    layout: SliceLayout,
-    tiers: Sequence[_TierSpec],
-    tier_num_resident: Sequence[int],
-    *,
-    max_active: int,
-    max_control_slices: int,
-    mailbox_control_bytes: int,
-) -> int:
-    total_resident = sum(tier_num_resident)
-    total_slots = total_resident + max_active
-    num_tables = layout.num_offset_tables
-    has_slice_tier = len(tiers) > 1 or any(tier.always_resident for tier in tiers)
-    total = total_slots * layout.record_stride_bytes + _compute_slot_directory_bytes(
-        num_slices,
-        total_resident,
-        max_active,
-        has_slice_tier=has_slice_tier,
-        num_tiers=len(tiers),
-    )
-    total += 2 * num_slices * 4 + (2 * max_control_slices + 1) * 4
-    total += mailbox_control_bytes
-    if num_tables:
-        scratch_strides = compute_scratch_stride_bytes(tiers, tier_num_resident, num_tables)
-        total += sum(
-            tier.resident_payload_bytes if tier.always_resident else num_resident * tier.total_payload_bytes
-            for num_resident, tier in zip(tier_num_resident, tiers, strict=True)
-        )
-        total += max_active * sum(scratch_strides) + num_tables * (total_slots * 8 + num_slices * 4)
-    return total
-
-
-def compute_offload_vram_bytes(config: SliceBudgetConfig, tier_num_resident: Sequence[int]) -> int:
-    return _compute_offload_vram_bytes(
-        config.num_slices,
-        config.layout,
-        config.tiers,
-        tier_num_resident,
-        max_active=config.max_active,
-        max_control_slices=config.max_control_slices,
-        mailbox_control_bytes=config.mailbox_control_bytes,
-    )
-
-
-def build_budget_config(
-    num_slices: int,
-    layout: SliceLayout,
-    tiers: tuple[_TierSpec, ...],
-    slice_payload_stride_bytes: Sequence[tuple[int, ...]],
-    *,
-    max_active: int,
-    max_control_slices: int,
-    mailbox_control_bytes: int,
-) -> SliceBudgetConfig:
-    full_vram_bytes = (
-        num_slices * layout.record_stride_bytes
-        + sum(sum(strides) for strides in slice_payload_stride_bytes)
-        + layout.num_offset_tables * num_slices * 8
-    )
-
-    def _cost(num_resident_by_tier: Sequence[int]) -> int:
-        return _compute_offload_vram_bytes(
-            num_slices,
-            layout,
-            tiers,
-            num_resident_by_tier,
-            max_active=max_active,
-            max_control_slices=max_control_slices,
-            mailbox_control_bytes=mailbox_control_bytes,
-        )
-
-    resident = [tier.num_slices if tier.always_resident else 0 for tier in tiers]
-    if len(tiers) > 1 and layout.num_offset_tables > 0:
-        # Auto-keep any giant tier resident when full residency costs <= the scratch overhead it forces.
-        while True:
-            offloaded_indices = [
-                index
-                for index, tier in enumerate(tiers)
-                if not tier.always_resident and resident[index] < tier.num_slices
-            ]
-            if len(offloaded_indices) <= 1:
-                break
-            best_index, best_cost = -1, _cost(resident)
-            for index in offloaded_indices:
-                candidate = list(resident)
-                candidate[index] = tiers[index].num_slices
-                if (cost := _cost(candidate)) < best_cost:
-                    best_index, best_cost = index, cost
-            if best_index < 0:
-                break
-            resident[best_index] = tiers[best_index].num_slices
-    base_resident = tuple(resident)
-    min_vram_bytes = (
-        full_vram_bytes
-        if all(nr >= tier.num_slices for nr, tier in zip(base_resident, tiers, strict=True))
-        else min(_cost(base_resident), full_vram_bytes)
-    )
-    has_slice_tier = len(tiers) > 1 or any(tier.always_resident for tier in tiers)
-    directory_slot_bytes = _compute_slot_directory_bytes(
-        num_slices, 1, max_active, has_slice_tier=has_slice_tier, num_tiers=len(tiers)
-    ) - _compute_slot_directory_bytes(
-        num_slices, 0, max_active, has_slice_tier=has_slice_tier, num_tiers=len(tiers)
-    )
-    return SliceBudgetConfig(
-        num_slices=num_slices,
-        layout=layout,
-        tiers=tiers,
-        max_active=max_active,
-        max_control_slices=max_control_slices,
-        mailbox_control_bytes=mailbox_control_bytes,
-        directory_slot_bytes=directory_slot_bytes,
-        full_vram_bytes=full_vram_bytes,
-        base_tier_num_resident=base_resident,
-        min_vram_bytes=min_vram_bytes,
-    )
-
-
-def compute_tier_slot_vram_bytes(config: SliceBudgetConfig, tier: _TierSpec) -> int:
-    """Marginal VRAM bytes for one resident slot in an evictable tier."""
-    return (
-        config.layout.record_stride_bytes
-        + tier.total_payload_bytes
-        + 8 * config.layout.num_offset_tables
-        + config.directory_slot_bytes
-    )
-
-
-def fit_tier_surplus(
-    config: SliceBudgetConfig,
-    tier_num_resident: list[int],
-    offloaded_indices: Sequence[int],
-    budget: int,
-    *,
-    floor: Sequence[int] | None = None,
-) -> None:
-    surplus = budget - compute_offload_vram_bytes(config, tier_num_resident)
-    if surplus <= 0:
-        return
-    min_resident = config.base_tier_num_resident if floor is None else floor
-    slot_bytes = {
-        index: compute_tier_slot_vram_bytes(config, config.tiers[index])
-        for index in offloaded_indices
-    }
-    total_demand = sum(
-        (config.tiers[index].num_slices - tier_num_resident[index]) * slot_bytes[index]
-        for index in offloaded_indices
-    )
-    if total_demand <= 0:
-        return
-    for index in offloaded_indices:
-        tier = config.tiers[index]
-        remaining = tier.num_slices - tier_num_resident[index]
-        # Demand-weighted split gives every tier the same initial residency fraction
-        # instead of starving higher-bitrate tiers.
-        tier_num_resident[index] = min(
-            tier.num_slices, tier_num_resident[index] + (surplus * remaining) // total_demand
-        )
-    while compute_offload_vram_bytes(config, tier_num_resident) > budget:
-        shrunk = next(
-            (index for index in reversed(offloaded_indices) if tier_num_resident[index] > min_resident[index]),
-            -1,
-        )
-        if shrunk < 0:
-            break
-        tier_num_resident[shrunk] -= 1
-    while True:
-        progressed = False
-        for index in offloaded_indices:
-            if tier_num_resident[index] < config.tiers[index].num_slices:
-                tier_num_resident[index] += 1
-                if compute_offload_vram_bytes(config, tier_num_resident) <= budget:
-                    progressed = True
-                else:
-                    tier_num_resident[index] -= 1
-        if not progressed:
-            break
-
-
-def plan_strided_resident_slices(
-    tiers: Sequence[_TierSpec],
-    tier_num_resident: Sequence[int],
-    spans: Sequence[SliceModuleSpan],
-) -> list[int]:
-    """Distribute each evictable tier's initial VRAM resident slots evenly across layers."""
-    result: list[int] = []
-    for tier, num_resident in zip(tiers, tier_num_resident, strict=True):
-        if num_resident <= 0:
-            continue
-        if tier.always_resident or num_resident >= tier.num_slices or len(spans) <= 1:
-            result.extend(tier.slice_ids[:num_resident])
-            continue
-        prefix = prev = 0
-        for span in spans:
-            bucket = [s for s in tier.slice_ids if span.slice_offset <= s < span.slice_offset + span.num_slices]
-            prefix += len(bucket)
-            curr = (prefix * num_resident) // tier.num_slices
-            result.extend(bucket[: curr - prev])
-            prev = curr
-    return result
-
-
-def plan_tier_num_resident(config: SliceBudgetConfig, budget: int | None) -> tuple[int, ...] | None:
-    """Return per-tier resident counts for `budget`, or `None` when all-VRAM fits."""
-    if budget is None or budget >= config.full_vram_bytes:
-        return None
-    if budget < config.min_vram_bytes:
-        raise ValueError(
-            f"max_vram_bytes ({budget}) is below minimum required ({config.min_vram_bytes}) for "
-            f"max_active_slices={config.max_active} scratch slots and SlotDirectory metadata."
-        )
-    resident = list(config.base_tier_num_resident)
-    offloaded_indices = config.rebalanceable_tier_indices
-    if not offloaded_indices:
-        return None
-    fit_tier_surplus(config, resident, offloaded_indices, budget)
-    return (
-        None
-        if all(nr >= tier.num_slices for nr, tier in zip(resident, config.tiers, strict=True))
-        else tuple(resident)
-    )

@@ -1,5 +1,5 @@
 //! Layer 1: Cross-ring DMA completion leases, stream-synchronize RAII guard,
-//! and unwind-safe pageable H2D batch copy helpers.
+//! and unwind-safe synchronous host-to-GPU batch copy helpers.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,10 +35,21 @@ impl<'a> TransferContext<'a> {
     }
 }
 
-/// One sub-range copy from a staged or pageable host buffer to a validated GPU destination.
+/// Source address for one synchronous host-to-GPU copy inside a single-stamp batch.
 #[derive(Clone, Copy)]
-pub(super) struct PageableCopy {
-    pub(super) source_offset: usize,
+pub(super) enum HostCopySource {
+    /// Direct host pointer kept live by an `EntryReadLease`, `UnpublishedSpanGuard`, or
+    /// `Arc<[u8]>` owned inside the batch's `owner`.
+    Direct(*const u8),
+    /// Byte offset inside the staging slice returned by `as_staging(&owner)` (keeps pointers
+    /// strictly derived from `OwnedLeakGuard` under Miri Stacked Borrows).
+    Staging(usize),
+}
+
+/// One synchronous host -> GPU copy descriptor targeting a validated GPU destination.
+#[derive(Clone, Copy)]
+pub(super) struct HostCopy {
+    pub(super) source: HostCopySource,
     pub(super) destination_gpu_pointer: usize,
     pub(super) size_bytes: usize,
 }
@@ -67,25 +78,25 @@ impl<T, L: FnOnce(T)> Drop for OwnedLeakGuard<'_, T, L> {
     }
 }
 
-/// Synchronously copy one or more slices of a pageable host buffer (`owner`) to GPU destinations
-/// on `context.stream`, ensuring the GPU finishes reading the slice before returning or unwinding.
+/// Synchronously copy one or more host spans owned by `owner` to GPU destinations on
+/// `context.stream` under ONE `DeviceGuard`, ONE `TicketRing::stamp`, and ONE `synchronize_host`.
 ///
-/// Each `PageableCopy` is issued individually (never merged across independent GPU destination
-/// pointers, preserving Rust pointer provenance under Miri and distinct CUDA/HIP allocation
-/// boundaries). Local LIFO drop order (`synchronize_guard` -> `_device_guard` -> `leak_guard`)
-/// guarantees that on BOTH `Err` and panic unwind, fallback stream synchronization runs first;
-/// if it fails, `on_leak(owner)` runs so active GPU DMA never UAFs `owner`.
+/// Local LIFO drop order (`synchronize_guard` -> `_device_guard` -> `leak_guard`) guarantees
+/// that on BOTH `Err` and panic unwind, fallback stream synchronization runs first; if it fails,
+/// `on_leak(owner)` runs so active GPU DMA never UAFs any leased span, `Arc<[u8]>`, or staging
+/// buffer inside `owner`.
 ///
 /// # Safety
-/// - Every `PageableCopy` in `copies` must have `source_offset + size_bytes <= as_slice(&owner).len()`
+/// - Every `HostCopy` in `copies` must point to readable host memory live for the duration of
+///   `owner` (`Staging(offset)` must satisfy `offset + size_bytes <= as_staging(&owner).len()`)
 ///   and a valid writable `destination_gpu_pointer` of at least `size_bytes` bytes on
 ///   `context.ticket_ring`'s bound GPU.
 /// - `context.stream` must belong to `context.ticket_ring`'s GPU device.
-pub(super) unsafe fn copy_h2d_pageable_batch_and_synchronize<T>(
+pub(super) unsafe fn copy_h2d_host_copies_and_synchronize<T>(
     owner: T,
-    as_slice: impl FnOnce(&T) -> &[u8],
+    as_staging: impl FnOnce(&T) -> &[u8],
     on_leak: impl FnOnce(T),
-    copies: &[PageableCopy],
+    copies: &[HostCopy],
     context: TransferContext<'_>,
 ) -> Result<u64> {
     if copies.is_empty() {
@@ -97,7 +108,7 @@ pub(super) unsafe fn copy_h2d_pageable_batch_and_synchronize<T>(
         synchronize_failed: &local_synchronize_failed,
         on_leak: Some(on_leak),
     };
-    let source = as_slice(leak_guard.get());
+    let staging = as_staging(leak_guard.get());
     let runtime = context.ticket_ring.runtime();
     let _device_guard = DeviceGuard::enter(runtime.as_ref(), context.ticket_ring.device_id())?;
     let mut synchronize_guard = StreamSynchronizeGuard::new(
@@ -111,19 +122,26 @@ pub(super) unsafe fn copy_h2d_pageable_batch_and_synchronize<T>(
         if copy.size_bytes == 0 {
             continue;
         }
-        debug_assert!(
-            copy.source_offset
-                .checked_add(copy.size_bytes)
-                .is_some_and(|end| end <= source.len())
-        );
-        // SAFETY: `source` borrows `leak_guard.owner` (which outlives `synchronize_guard`),
-        // `[source_offset .. +size_bytes)` is in bounds of `source`, and `destination_gpu_pointer`
-        // is a valid writable GPU buffer for `size_bytes` bytes on `context.ticket_ring`'s active
-        // device; LIFO drop synchronizes `stream` (or leaks `owner`) before `owner` drops.
+        let source_pointer = match copy.source {
+            HostCopySource::Direct(ptr) => ptr,
+            HostCopySource::Staging(offset) => {
+                debug_assert!(
+                    offset
+                        .checked_add(copy.size_bytes)
+                        .is_some_and(|end| end <= staging.len())
+                );
+                // SAFETY: Caller guarantees `offset + copy.size_bytes <= staging.len()`.
+                unsafe { staging.as_ptr().add(offset) }
+            }
+        };
+        // SAFETY: `source_pointer` is backed by `leak_guard.owner` (which outlives
+        // `synchronize_guard`) for `copy.size_bytes` bytes, and `destination_gpu_pointer` is a
+        // valid writable GPU buffer on `context.ticket_ring`'s active device; LIFO drop
+        // synchronizes `stream` (or leaks `owner`) before `owner` drops.
         unsafe {
             runtime.copy_h2d_async(
                 copy.destination_gpu_pointer,
-                source.as_ptr().add(copy.source_offset),
+                source_pointer,
                 copy.size_bytes,
                 context.stream,
             )?;

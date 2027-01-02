@@ -97,93 +97,99 @@ def test_host_store_owns_ticket_rings_and_loaders_sync_only_own_tickets(
 
     _run_two(m_a, ldr_a)
     _run_two(m_b, ldr_b)
+    assert ldr_a._guard.has_pending_tickets() and ldr_b._guard.has_pending_tickets()
 
-    synced: list[tuple[int, object]] = []
-    orig_sync = HostStore._synchronize_ticket
-    monkeypatch.setattr(
-        HostStore,
-        "_synchronize_ticket",
-        lambda self, ticket, *, device=None: (
-            synced.append((ticket, device)),
-            orig_sync(self, ticket, device=device),
-        )[1],
-    )
-
-    # Unloading ldr_a syncs only ldr_a's own pending ticket (not ldr_b's higher ticket).
+    # Unloading ldr_a drains only ldr_a's own pending tickets via fused guard.drain_tickets(),
+    # leaving ldr_b's pending tickets untouched.
+    q0 = rt._get_fake_stats()["event_queries"]
     ldr_a.unload()
-    assert len(synced) == 1 and synced[0][0] > 0 and synced[0][1] == torch.device("cpu")
-    tk_a = synced[0][0]
+    q1 = rt._get_fake_stats()["event_queries"]
+    assert not ldr_a._guard.has_pending_tickets() and ldr_b._guard.has_pending_tickets() and q1 > q0
 
-    # Reloading resident-only and unloading again performs zero extra _synchronize_ticket calls.
-    synced.clear()
+    # Reloading resident-only syncs its H2D load inline in 1 fused FFI call (leaving 0 pending
+    # tickets), so unloading again performs zero extra event queries.
     ldr_a.load()
-    assert len(synced) == 1
-    synced.clear()
+    q2 = rt._get_fake_stats()["event_queries"]
+    assert not ldr_a._guard.has_pending_tickets() and q2 > q1
     ldr_a.unload()
-    assert synced == []
+    assert rt._get_fake_stats()["event_queries"] == q2
 
-    # Failed _synchronize_ticket during unload() still tears down GPU state and retains the failed ticket
-    # so subsequent close() retries and drains it cleanly.
-    ldr_b_tickets: list[int] = []
+    # Failed drain during unload() must NOT drop unretained GPU buffers or restore meta before
+    # GPU quiescence, keeps vram_bytes honest, rejects load() while sync fails, and recovers once sync succeeds.
+    retained_state = ldr_b._bound.blocks._state
+    assert retained_state is not None
     monkeypatch.setattr(
-        HostStore,
-        "_synchronize_ticket",
-        lambda _self, ticket, *, device=None: (
-            ldr_b_tickets.append(ticket),
-            (_ for _ in ()).throw(RuntimeError("injected synchronize_ticket failure")),
-        )[1],
+        ldr_b._bound.blocks,
+        "_drain_streams",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("injected drain_tickets failure")),
     )
-    with pytest.raises(RuntimeError, match="injected synchronize_ticket failure"):
-        ldr_b.unload()
-    assert not ldr_b.is_loaded and m_b[0].weight.device.type == "meta"
-    assert len(ldr_b_tickets) == 1 and ldr_b_tickets[0] > tk_a
-
-    synced.clear()
-    monkeypatch.setattr(
-        HostStore,
-        "_synchronize_ticket",
-        lambda self, ticket, *, device=None: (
-            synced.append((ticket, device)),
-            orig_sync(self, ticket, device=device),
-        )[1],
-    )
-    ldr_b.close()
-    assert synced == [(ldr_b_tickets[0], torch.device("cpu"))]
+    for op in (ldr_b.unload, lambda b=ldr_b: b.load(max_vram_bytes=b.min_vram_bytes)):
+        with pytest.raises(RuntimeError, match="injected drain_tickets failure"):
+            op()
+        assert (
+            not ldr_b.is_loaded
+            and ldr_b._bound.blocks._state is retained_state
+            and ldr_b.vram_bytes > 0
+            and ldr_b._guard.has_pending_tickets()
+        )
 
     monkeypatch.undo()
+    ldr_b.load(max_vram_bytes=ldr_b.min_vram_bytes)
+    new_state = ldr_b._bound.blocks._state
+    assert ldr_b.is_loaded and new_state is not None and new_state is not retained_state
+    _run_two(m_b, ldr_b)
+    ldr_b.close()
+    assert m_b[0].weight.device.type == "meta" and ldr_b.vram_bytes == 0 and not ldr_b._guard.has_pending_tickets()
+    assert rt._get_fake_stats()["event_queries"] > q2
+
     ldr_a.close()
-    del ldr_a, ldr_b, host
+    del retained_state, new_state, op, ldr_a, ldr_b, host
     gc.collect()
     st = rt._get_fake_stats()
     assert st["events_created"] > 0 and st["events_created"] == st["events_destroyed"]
 
 
-def test_failed_adapter_apply_still_tracks_and_drains_stamped_tickets(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Mid-merge exceptions in apply_parameter_plan still record earlier stamped tickets for unload()."""
-    _, host = _fake_host()
+def test_failed_adapter_apply_still_tracks_and_drains_stamped_tickets() -> None:
+    """Mid-merge exceptions leave resident loads already synced and streamed loads tracked for unload()."""
+    rt, host = _fake_host()
     with torch.device("meta"):
         mod = nn.Sequential(nn.Linear(8, 1, bias=False))
     ldr = ModelLoader(mod, {"0.weight": torch.randn(1, 8)}, store=host, device="cpu").load()
 
-    # Valid LoRA A/B shapes (rank 2 -> 4x8) that broadcast-expand (1, 8) inside _validate_update_shape
-    # *after* both A and B tensors are transferred via HostStore.
+    # Resident load uses fused synchronize=True: H2D is already synced before _validate_update_shape raises.
     bad_lora = Adapter({"0.lora_A.weight": torch.randn(2, 8), "0.lora_B.weight": torch.randn(4, 2)})
+    queries_before = rt._get_fake_stats()["event_queries"]
     with pytest.raises(ValueError, match="would expand target shape"):
         ldr.set_adapters([bad_lora], [1.0])
-
-    synced: list[int] = []
-    orig_sync = host._synchronize_ticket
-    monkeypatch.setattr(
-        host,
-        "_synchronize_ticket",
-        lambda ticket, *, device=None: (synced.append(ticket), orig_sync(ticket, device=device))[1],
-    )
-    ldr.unload()
-    assert len(synced) == 1 and synced[0] > 0
-    monkeypatch.undo()
+    assert rt._get_fake_stats()["event_queries"] > queries_before
+    assert not ldr._guard.has_pending_tickets()
     ldr.close()
+
+    # Offloaded block uses fused async guard=self._guard: mid-merge exception after H2D still
+    # retains the stamped ticket on EntryGuard until unload() drains it.
+    with torch.device("meta"):
+        mod_off = nn.Sequential(
+            nn.Linear(8, 1, bias=False), nn.Linear(8, 1, bias=False), nn.Linear(8, 1, bias=False)
+        )
+    ldr_off = ModelLoader(
+        mod_off,
+        {f"{i}.weight": torch.randn(1, 8) for i in range(3)},
+        store=host,
+        device="cpu",
+        offload_blocks=(mod_off[0], mod_off[1], mod_off[2]),
+        num_block_buffers=1,
+    )
+    ldr_off.load(max_vram_bytes=ldr_off.min_vram_bytes)
+    assert ldr_off.is_offloaded and ldr_off.num_resident_blocks == 0
+    ldr_off.set_adapters([bad_lora], [1.0])
+    with pytest.raises(ValueError, match="would expand target shape"), use_block(mod_off[0], ldr_off):
+        pass
+    assert ldr_off._guard.has_pending_tickets()
+    queries_before_unload = rt._get_fake_stats()["event_queries"]
+    ldr_off.unload()
+    assert not ldr_off._guard.has_pending_tickets()
+    assert rt._get_fake_stats()["event_queries"] > queries_before_unload
+    ldr_off.close()
 
 
 def test_register_cached_distinguishes_reopened_and_distinct_files_and_o1_unregister(
@@ -249,24 +255,26 @@ def test_set_adapters_recovers_resident_weights_and_mailbox_after_restore_failur
     assert ldr.is_offloaded
 
     new_head = torch.full((8, 8), 5.0)
-    orig_setup = ldr._blocks.streamer._open_mailbox
+    pool = ldr._bound.blocks.stream_pool
+    assert pool is not None
+    orig_setup = pool.open_mailbox
     fail_once = True
 
-    def _boom_once(overflow: list[object]) -> None:
+    def _boom_once(*args: object, **kwargs: object) -> None:
         nonlocal fail_once
         if fail_once:
             fail_once = False
             raise RuntimeError("injected mailbox restore failure")
-        orig_setup(overflow)  # type: ignore[arg-type]
+        orig_setup(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(ldr._blocks.streamer, "_open_mailbox", _boom_once)
+    monkeypatch.setattr(pool, "open_mailbox", _boom_once)
     with pytest.raises(RuntimeError, match="injected mailbox restore failure"):
         ldr.set_adapters([Adapter(values={"head.weight": new_head})], [1.0])
 
     # Retrying previous (empty) adapters must NOT no-op: it restores base resident weight and mailbox.
     ldr.set_adapters([])
     torch.testing.assert_close(shell.head.weight.data, base_head)
-    assert ldr._blocks.streamer._mailbox is not None and ldr._blocks.streamer._mailbox.is_open
+    assert pool._mailbox is not None and pool._mailbox.is_open
     ldr.close()
 
 
@@ -610,7 +618,7 @@ def test_model_loader_set_adapters_failure_does_not_leak_wids(
 
     monkeypatch.setattr(host, "_register", _track_reg)
 
-    orig_apply = ldr._blocks.apply_adapter_change
+    orig_apply = ldr._bound.blocks.apply_adapter_change
     failed_once = False
 
     def _boom_apply(*args: object, **kwargs: object) -> None:
@@ -620,7 +628,7 @@ def test_model_loader_set_adapters_failure_does_not_leak_wids(
             raise RuntimeError("boom during adapter apply")
         orig_apply(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(ldr._blocks, "apply_adapter_change", _boom_apply)
+    monkeypatch.setattr(ldr._bound.blocks, "apply_adapter_change", _boom_apply)
     with pytest.raises(RuntimeError, match="boom during adapter apply"):
         ldr.set_adapters([q_adapter], [1.0])
     assert len(registered) > 0
@@ -682,7 +690,7 @@ def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
         ldr.load(max_vram_bytes=0)
     assert not ldr.is_loaded and ldr.adapter_version == 2
 
-    orig_blocks_load = ldr._blocks.load
+    orig_blocks_load = ldr._bound.blocks.load
     failed_load = False
 
     def _boom_load(*args: object, **kwargs: object) -> None:
@@ -692,7 +700,7 @@ def test_model_loader_preload_adapters_swap_dedup_and_load_rollback(
             raise RuntimeError("boom during blocks load")
         orig_blocks_load(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(ldr._blocks, "load", _boom_load)
+    monkeypatch.setattr(ldr._bound.blocks, "load", _boom_load)
     with pytest.raises(RuntimeError, match="boom during blocks load"):
         ldr.load(max_vram_bytes=ldr.min_vram_bytes)
     assert not ldr.is_loaded and ldr.adapter_version == 2 and shell.blocks[0].weight.device.type == "meta"
@@ -755,3 +763,58 @@ def test_adapter_version_deduplicates_and_increments_monotonically(tmp_path: Pat
     assert ldr.adapter_version == 5 and tuple(mod[0].weight.shape) == (8, 8)
     torch.testing.assert_close(mod[0].weight.detach(), raw.reshape(8, 8))
     ldr.close()
+
+
+def test_quantized_probe_active_target_fails_fast_on_bad_active_type() -> None:
+    """Broken `active_type` transcode probes must fail fast instead of silently under-counting VRAM."""
+    from piper_kernels.weights import QuantizedWeight
+
+    class _UnsupportedActive(QuantizedWeight):
+        tensor_data_names = ("dense",)
+        tensor_attribute_names = ()
+
+        @staticmethod
+        def __new__(cls, dense: torch.Tensor) -> _UnsupportedActive:
+            obj = torch.Tensor._make_wrapper_subclass(
+                cls, tuple(dense.shape), dtype=dense.dtype, device=dense.device
+            )
+            obj.dense = dense
+            return obj
+
+        def _validate_storage_for_export(self) -> None:
+            pass
+
+    class _BrokenTranscodeWeight(QuantizedWeight):
+        tensor_data_names = ("packed",)
+        tensor_attribute_names = ()
+
+        @staticmethod
+        def __new__(cls, packed: torch.Tensor) -> _BrokenTranscodeWeight:
+            obj = torch.Tensor._make_wrapper_subclass(
+                cls, tuple(packed.shape), dtype=packed.dtype, device=packed.device
+            )
+            obj.packed = packed
+            return obj
+
+        def empty_active(
+            self, target_type: type[torch.Tensor], *, device: torch.device | str | None = None
+        ) -> torch.Tensor:
+            del target_type, device
+            raise ValueError("unsupported active_type transcode target")
+
+        def _validate_storage_for_export(self) -> None:
+            pass
+
+    _, host = _fake_host()
+    spec = QuantizedWeightSpec(
+        _BrokenTranscodeWeight,
+        {"packed": torch.zeros((4, 8), dtype=torch.uint8)},
+        {},
+        active_type=_UnsupportedActive,
+    )
+    with torch.device("meta"):
+        mod = nn.Sequential(nn.Linear(8, 4, bias=False))
+    with pytest.raises(ValueError, match="unsupported active_type transcode target"):
+        ModelLoader(mod, {"0.weight": spec}, store=host, device="cpu")
+    assert host.stats.num_pinned_entries == 0 and host.stats.num_pageable_entries == 0
+

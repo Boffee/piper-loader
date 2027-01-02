@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -14,8 +14,9 @@ from torch import nn
 
 from . import _core
 from ._packing import ParameterTarget, align_up, compute_packed_field_offsets
+from ._quantized import build_quantized_metadata_key
 from ._staging import MailboxHandle, enter_device_context, get_current_stream_handle
-from .checkpoint import FileTensor, QuantizedWeightSpec, _read_limited_cpu_slot
+from .checkpoint import FileTensor, QuantizedWeightSpec, _read_limited_cpu_field
 from .host_store import copy_tensor_bytes
 
 _INT32_MAX = (1 << 31) - 1
@@ -57,8 +58,10 @@ class _QuantizedTableLayout:
     shared_cpu: Mapping[str, torch.Tensor]
 
 
-@dataclass
-class TableEntry:
+@dataclass(frozen=True)
+class TableSpec:
+    """Immutable descriptor for one offloaded row table backed by `RowStore`."""
+
     table_id: int
     targets: tuple[ParameterTarget, ...]
     placeholder_shape: tuple[int, ...]
@@ -70,7 +73,6 @@ class TableEntry:
     shared_vram_bytes: int
     layout_key: tuple[object, ...]
     quantized: _QuantizedTableLayout | None
-    shared_device: Mapping[str, torch.Tensor] | None = None
 
     @property
     def field_row_bytes(self) -> list[int]:
@@ -86,21 +88,21 @@ class TableBatch:
     """One contiguous run of same-layout offloaded tables staged in a single `HostMailbox` pass."""
 
     start_position: int
-    entries: tuple[TableEntry, ...]
+    specs: tuple[TableSpec, ...]
     num_rows: int
     table_ids: tuple[int, ...]
 
     @property
     def batch_rows(self) -> int:
-        return len(self.entries) * self.num_rows
+        return len(self.specs) * self.num_rows
 
     @property
     def layout_key(self) -> tuple[object, ...]:
-        return self.entries[0].layout_key
+        return self.specs[0].layout_key
 
     @property
     def total_rows(self) -> int:
-        return self.entries[0].total_rows
+        return self.specs[0].total_rows
 
 
 @dataclass
@@ -156,9 +158,10 @@ def _inspect_quantized_table(
     dict[str, torch.Tensor],
     dict[str, object],
 ]:
-    if spec.needs_transcode:
+    active_type = spec.resolved_active_type
+    if active_type is not spec.weight_type:
         raise ValueError(
-            f"QuantizedWeightSpec specifies active_type={spec.resolved_active_type.__name__} != "
+            f"QuantizedWeightSpec specifies active_type={active_type.__name__} != "
             f"weight_type={spec.weight_type.__name__}; offload_tables wraps weights zero-copy."
         )
     if spec.ndim < 1 or spec.shape[0] <= 0:
@@ -167,9 +170,9 @@ def _inspect_quantized_table(
         )
     num_rows = int(spec.shape[0])
     shell = spec.to_meta()
-    cpu_slots = spec._validate_cpu_slots()
-    plan0 = shell.row_slice_plan(0, 1, cpu_slots=cpu_slots or None)
-    plan1 = shell.row_slice_plan(1, 2, cpu_slots=cpu_slots or None) if num_rows >= 2 else None
+    cpu_fields = spec._validate_cpu_fields()
+    plan0 = shell.row_slice_plan(0, 1, cpu_slots=cpu_fields or None)
+    plan1 = shell.row_slice_plan(1, 2, cpu_slots=cpu_fields or None) if num_rows >= 2 else None
     if plan1 is not None and (
         plan1.slots.keys() != plan0.slots.keys() or dict(plan1.metadata) != dict(plan0.metadata)
     ):
@@ -180,18 +183,18 @@ def _inspect_quantized_table(
     fields: list[_QuantizedFieldLayout] = []
     raw_fields: list[_core.FileTensor] = []
     shared: dict[str, torch.Tensor] = {}
-    for slot_name, span0 in plan0.slots.items():
-        if slot_name not in spec.storage:
+    for field_name, span0 in plan0.slots.items():
+        if field_name not in spec.storage:
             raise RuntimeError(
-                f"{spec.weight_type.__name__} row_slice_plan referenced unknown slot {slot_name!r}."
+                f"{spec.weight_type.__name__} row_slice_plan referenced unknown field {field_name!r}."
             )
-        source = spec.storage[slot_name]
+        source = spec.storage[field_name]
         if span0 is None:
-            if plan1 is not None and plan1.slots.get(slot_name) is not None:
+            if plan1 is not None and plan1.slots.get(field_name) is not None:
                 raise ValueError(
-                    f"QuantizedWeightSpec slot {slot_name!r} has non-uniform shared slice plan."
+                    f"QuantizedWeightSpec field {field_name!r} has non-uniform shared slice plan."
                 )
-            shared[slot_name] = _read_limited_cpu_slot(source, slot_name)
+            shared[field_name] = _read_limited_cpu_field(source, field_name)
             continue
         if (
             not isinstance(span0, SlotSpan)
@@ -200,37 +203,38 @@ def _inspect_quantized_table(
             or span0.shape[0] != 1
         ):
             raise ValueError(
-                f"offload_tables only supports fixed-row QuantizedWeightSpec (slot {slot_name!r} is not fixed-row)."
+                f"offload_tables only supports fixed-row QuantizedWeightSpec (field {field_name!r} is not fixed-row)."
             )
-        slot_row_shape = tuple(int(dim) for dim in span0.shape[1:])
-        slot_row_elements = math.prod(slot_row_shape)
-        if plan1 is not None and plan1.slots.get(slot_name) != SlotSpan(
-            slot_row_elements, span0.shape
+        field_row_shape = tuple(int(dim) for dim in span0.shape[1:])
+        field_row_elements = math.prod(field_row_shape)
+        if plan1 is not None and plan1.slots.get(field_name) != SlotSpan(
+            field_row_elements, span0.shape
         ):
             raise ValueError(
-                f"offload_tables only supports fixed-row QuantizedWeightSpec (slot {slot_name!r} has variable stride)."
+                "offload_tables only supports fixed-row QuantizedWeightSpec "
+                f"(field {field_name!r} has variable stride)."
             )
         if not isinstance(source, FileTensor):
             raise ValueError(
-                f"offload_tables requires disk-backed FileTensor for per-row slot {slot_name!r}; "
+                f"offload_tables requires disk-backed FileTensor for per-row field {field_name!r}; "
                 f"got {type(source).__name__}."
             )
-        if tuple(source.shape) != (num_rows, *slot_row_shape):
+        if tuple(source.shape) != (num_rows, *field_row_shape):
             raise ValueError(
-                f"offload_tables only supports fixed-row QuantizedWeightSpec (slot {slot_name!r} shape "
-                f"{tuple(source.shape)} != expected {(num_rows, *slot_row_shape)})."
+                f"offload_tables only supports fixed-row QuantizedWeightSpec (field {field_name!r} shape "
+                f"{tuple(source.shape)} != expected {(num_rows, *field_row_shape)})."
             )
         fields.append(
             _QuantizedFieldLayout(
-                name=slot_name,
+                name=field_name,
                 dtype=source.dtype,
-                row_shape=slot_row_shape,
-                row_bytes=slot_row_elements * source.dtype.itemsize,
+                row_shape=field_row_shape,
+                row_bytes=field_row_elements * source.dtype.itemsize,
             )
         )
         raw_fields.append(source._raw)
     if not fields:
-        raise ValueError("QuantizedWeightSpec must have at least one per-row storage slot.")
+        raise ValueError("QuantizedWeightSpec must have at least one per-row storage field.")
     return fields, raw_fields, shared, dict(plan0.metadata)
 
 
@@ -244,10 +248,9 @@ def _collect_quantized_buffer_owned_storage(
     seen: set[int] = {int(backing.untyped_storage().data_ptr())}
     owned: list[torch.Tensor] = [backing]
     total = int(backing.untyped_storage().nbytes())
-    names, _ = wrapper.__tensor_flatten__()
-    for name in names:
-        tensor = getattr(wrapper, name, None)
-        if isinstance(tensor, torch.Tensor) and tensor.device.type != "meta":
+    storage_map, _ = wrapper.as_storage()
+    for tensor in storage_map.values():
+        if tensor.device.type != "meta":
             storage = tensor.untyped_storage()
             pointer = int(storage.data_ptr())
             if pointer not in shared_pointers and pointer not in seen:
@@ -307,13 +310,13 @@ def _build_shared_layout_signature(shared_cpu: Mapping[str, torch.Tensor]) -> tu
     )
 
 
-def build_table_entry(
+def build_table_spec(
     table_id: int,
     full_name: str,
     targets: tuple[ParameterTarget, ...],
     placeholder: torch.Tensor,
     source: FileTensor | QuantizedWeightSpec,
-) -> tuple[TableEntry, list[_core.FileTensor]]:
+) -> tuple[TableSpec, list[_core.FileTensor]]:
     if isinstance(source, QuantizedWeightSpec):
         quantized_fields, quantized_raw_fields, shared_cpu, row_metadata = _inspect_quantized_table(
             source
@@ -337,7 +340,7 @@ def build_table_entry(
             "quantized",
             source.weight_type,
             tuple((field.name, str(field.dtype), field.row_shape) for field in quantized_fields),
-            tuple(sorted((key, repr(value)) for key, value in row_metadata.items())),
+            build_quantized_metadata_key(row_metadata),
             _build_shared_layout_signature(shared_clean),
         )
         raw_fields = quantized_raw_fields
@@ -360,7 +363,7 @@ def build_table_entry(
             f"exceeding the supported maximum of {_INT32_MAX} rows."
         )
 
-    entry = TableEntry(
+    spec = TableSpec(
         table_id=table_id,
         targets=targets,
         placeholder_shape=tuple(int(dim) for dim in placeholder.shape),
@@ -373,7 +376,7 @@ def build_table_entry(
         layout_key=layout_key,
         quantized=quantized_layout,
     )
-    return entry, raw_fields
+    return spec, raw_fields
 
 
 def _build_field_slab(
@@ -396,14 +399,16 @@ def _build_field_slab(
 
 def allocate_table_buffer(
     device: torch.device,
-    entry: TableEntry,
+    spec: TableSpec,
     num_rows: int,
+    *,
+    shared_device: Mapping[str, torch.Tensor] = MappingProxyType({}),
 ) -> TableBuffer:
     with torch.inference_mode(False), enter_device_context(device):
         stream_handle = get_current_stream_handle(device)
-        quantized = entry.quantized
+        quantized = spec.quantized
         if quantized is not None:
-            offsets, total_packed = compute_packed_field_offsets(entry.field_row_bytes, num_rows)
+            offsets, total_packed = compute_packed_field_offsets(spec.field_row_bytes, num_rows)
             backing = torch.empty((total_packed,), dtype=torch.uint8, device=device)
             views: dict[str, torch.Tensor] = {}
             slabs: list[torch.Tensor] = []
@@ -428,9 +433,6 @@ def allocate_table_buffer(
                     unpads.append(unpad)
                     extra_owned.append(slab)
                     extra_vram_bytes += pad_vram_bytes
-            shared_device: Mapping[str, torch.Tensor] = (
-                entry.shared_device if entry.shared_device is not None else MappingProxyType({})
-            )
             views.update(shared_device)
             wrapped = quantized.weight_type.from_storage(views, quantized.metadata)
             if device.type == "meta":
@@ -452,8 +454,8 @@ def allocate_table_buffer(
                 stream_handle=stream_handle,
             )
 
-        buffer = torch.empty((num_rows, *entry.row_shape), dtype=entry.dtype, device=device)
-        slab, unpad, pad_vram_bytes = _build_field_slab(device, buffer, num_rows, entry.row_bytes)
+        buffer = torch.empty((num_rows, *spec.row_shape), dtype=spec.dtype, device=device)
+        slab, unpad, pad_vram_bytes = _build_field_slab(device, buffer, num_rows, spec.row_bytes)
         vram_bytes = 0 if device.type == "meta" else int(buffer.nbytes) + pad_vram_bytes
         owned = (buffer, slab) if unpad is not None else (buffer,)
         return TableBuffer(
@@ -468,37 +470,26 @@ def allocate_table_buffer(
 
 
 _MAX_TABLE_BATCH_BYTES = 8 * 1024 * 1024
-_TABLE_MAILBOX_BOUNCE_BYTES = 16 * 1024 * 1024
-_TABLE_MAILBOX_MIN_ENTRIES = 16
-_TABLE_MAILBOX_MAX_ENTRIES = 2048
-
-
-def compute_table_mailbox_entries(max_slab_bytes: Sequence[int]) -> int:
-    """Compute power-of-two `HostMailbox` capacity in `[16, 2048]` bounded by 16 MiB bounce RAM."""
-    bounce_row_bytes = sum(align_up(max(slab_bytes, 64), 64) for slab_bytes in max_slab_bytes)
-    budget_entries = max(1, _TABLE_MAILBOX_BOUNCE_BYTES // bounce_row_bytes)
-    return max(
-        _TABLE_MAILBOX_MIN_ENTRIES,
-        min(_TABLE_MAILBOX_MAX_ENTRIES, 1 << (budget_entries.bit_length() - 1)),
-    )
 
 
 def stream_rows_cpu_fallback(
     raw: _core.RowStore,
     device: torch.device,
-    targets: Sequence[TableEntry | nn.Module],
+    targets: Sequence[TableSpec | nn.Module],
     ids: torch.Tensor,
     ids_shape: tuple[int, ...],
+    shared_device_by_table: Sequence[Mapping[str, torch.Tensor]],
 ) -> Iterator[torch.Tensor]:
     """Pure-CPU fallback when `device='cpu'` is paired with a real CUDA/ROCm `HostStore`."""
     ids_cpu = _normalize_cpu_ids_flat(ids)
     num_rows = int(ids_cpu.numel())
     for target in targets:
-        if not isinstance(target, TableEntry):
+        if not isinstance(target, TableSpec):
             yield evaluate_standalone_table_module(target, ids)
             continue
-        buffer = allocate_table_buffer(device, target, num_rows)
-        buffer.backing.zero_()
+        buffer = allocate_table_buffer(
+            device, target, num_rows, shared_device=shared_device_by_table[target.table_id]
+        )
         offsets = (
             compute_packed_field_offsets(target.field_row_bytes, num_rows)[0]
             if target.quantized is not None
@@ -517,13 +508,13 @@ def stream_rows_cpu_fallback(
 
 
 def plan_table_batches(
-    targets: Sequence[TableEntry | nn.Module],
+    targets: Sequence[TableSpec | nn.Module],
     num_rows: int,
     *,
     max_mailbox_entries: int,
     max_batch_bytes: int = _MAX_TABLE_BATCH_BYTES,
 ) -> list[TableBatch]:
-    """Partition offloaded `TableEntry` runs into 1-ahead batches growing geometrically (1, 3, 9, ...).
+    """Partition offloaded `TableSpec` runs into 1-ahead batches growing geometrically (1, 3, 9, ...).
 
     Starting at 1 keeps layer-0 TTFT minimal, while 3x geometric growth ensures each subsequent
     batch hides behind prior layers' compute (preventing layer-1 stalls on cold NVMe and keeping
@@ -533,15 +524,15 @@ def plan_table_batches(
     position, total_targets, batch_table_limit = 0, len(targets), 1
     while position < total_targets:
         lead = targets[position]
-        if not isinstance(lead, TableEntry):
+        if not isinstance(lead, TableSpec):
             position += 1
             continue
         start_position = position
-        group: list[TableEntry] = [lead]
+        group: list[TableSpec] = [lead]
         position += 1
         while position < total_targets and len(group) < batch_table_limit:
             candidate = targets[position]
-            if not isinstance(candidate, TableEntry):
+            if not isinstance(candidate, TableSpec):
                 break
             next_rows = (len(group) + 1) * num_rows
             next_bytes = (
@@ -560,7 +551,7 @@ def plan_table_batches(
             position += 1
         batches.append(
             TableBatch(
-                start_position, tuple(group), num_rows, tuple(entry.table_id for entry in group)
+                start_position, tuple(group), num_rows, tuple(spec.table_id for spec in group)
             )
         )
         batch_table_limit = min(max_mailbox_entries, batch_table_limit * 3)
@@ -604,11 +595,11 @@ def stage_table_batch(
     *,
     capturing: bool,
     is_async: bool = False,
-) -> Callable[[], None] | None:
+) -> None:
     """Stage `batch` on the caller's single compute stream (blocking or async submit)."""
-    num_tables, batch_rows = len(batch.entries), batch.batch_rows
+    num_tables, batch_rows = len(batch.specs), batch.batch_rows
     if is_async and batch_rows > mailbox.max_entries:
-        return None
+        return
     device = mailbox.device
     keep_alive = (*buffer.owned_gpu_tensors, buffer.wrapped, ids_int32) if capturing else ()
 
@@ -621,7 +612,7 @@ def stage_table_batch(
                 num_operations = torch.full((1,), batch_rows, dtype=torch.int32, device=device)
                 if not capturing and len(num_operations_by_rows) < 16:
                     num_operations_by_rows[batch_rows] = num_operations
-        return mailbox.fetch_slabs(
+        mailbox.fetch_slabs(
             buffer.slab_tensors,
             batch_ids,
             batch_rows,
@@ -634,7 +625,7 @@ def stage_table_batch(
 
 def materialize_staged_batch(
     device: torch.device,
-    entry: TableEntry,
+    spec: TableSpec,
     buffer: TableBuffer,
     *,
     copy_dense_output: bool,
@@ -645,7 +636,7 @@ def materialize_staged_batch(
             with torch.inference_mode(False):
                 for destination_raw, padded_raw, raw_row_bytes in buffer.unpad_copies:
                     destination_raw.copy_(padded_raw[:, :raw_row_bytes])
-        if entry.quantized is not None:
+        if spec.quantized is not None:
             return buffer.wrapped.dequantize()
         if copy_dense_output:
             return buffer.wrapped.clone()

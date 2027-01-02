@@ -144,12 +144,15 @@ fn multi_field_packed_and_sharded_cat_gather() {
 
     let pool = RowStore::new(
         vec![vec![cat, idx1.get("s").unwrap().clone()]],
-        RowStoreConfig::default(),
+        RowStoreConfig {
+            direct_io: true,
+            max_cache_bytes: 16 * 1024,
+        },
     )
     .unwrap();
-    let mut offs = Vec::new();
-    let total = compute_packed_field_offsets_into(&[80, 4], 3, &mut offs).unwrap();
-    let mut packed = vec![0u8; total];
+    // Tight packed gather: 3 * 80 = 240B rounded to 64B -> offset 256 for field 1.
+    let offs = [0usize, 256usize];
+    let mut packed = vec![0u8; 256 + 3 * 4];
     pool.gather_packed_i64(0, &[0, 5, 9], &mut packed, &offs)
         .unwrap();
     assert_eq!(&packed[offs[0]..offs[0] + 80], &a_bytes[0..80]);
@@ -162,6 +165,35 @@ fn multi_field_packed_and_sharded_cat_gather() {
         &b_bytes[3 * 80..4 * 80]
     );
     assert_eq!(&packed[offs[1] + 8..offs[1] + 12], &s_bytes[9 * 4..10 * 4]);
+
+    // Strided gather (non-64B fields 80B + 4B into 128B + 64B bounce strides with duplicate ID):
+    // verifies direct strided write, 16B alignment tail zero-fill, cache hit, and deduplication.
+    let strides = [128usize, 64usize];
+    let strided_offs = [0usize, 4 * strides[0]];
+    let mut strided = vec![0xEEu8; strided_offs[1] + 4 * strides[1]];
+    pool.gather_tables_strided(&[0], &[0, 5, 9, 5], &mut strided, &strided_offs, &strides)
+        .unwrap();
+    for (pos, (exp_w, exp_s)) in [
+        (&a_bytes[0..80], &s_bytes[0..4]),
+        (&a_bytes[5 * 80..6 * 80], &s_bytes[5 * 4..6 * 4]),
+        (&b_bytes[3 * 80..4 * 80], &s_bytes[9 * 4..10 * 4]),
+        (&a_bytes[5 * 80..6 * 80], &s_bytes[5 * 4..6 * 4]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let w_off = strided_offs[0] + pos * strides[0];
+        let s_off = strided_offs[1] + pos * strides[1];
+        assert_eq!(&strided[w_off..w_off + 80], exp_w);
+        assert_eq!(&strided[s_off..s_off + 4], exp_s);
+        // 4B field padded to 16B alignment (`vec16` tail zeroed cleanly).
+        assert_eq!(&strided[s_off + 4..s_off + 16], &[0u8; 12]);
+    }
+    // Reject stride < row_bytes.
+    assert!(
+        pool.gather_tables_strided(&[0], &[0], &mut strided, &strided_offs, &[64, 64])
+            .is_err()
+    );
     pool.close();
 }
 
@@ -330,4 +362,72 @@ fn stack_and_heap_dedup_and_table_batch_boundaries() {
         }
     }
     pool.close();
+}
+
+#[cfg_attr(
+    miri,
+    ignore = "requires OS O_NONBLOCK/O_DIRECT/io_uring file syscalls"
+)]
+#[test]
+fn row_store_gather_packed_i64_raw_accepts_uninit_and_validates_before_touching_memory() {
+    use std::mem::MaybeUninit;
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("raw_gather.safetensors");
+    let rb0 = 16usize;
+    let rb1 = 8usize;
+    let f0: Vec<u8> = (0..8 * rb0).map(|i| ((i * 5 + 1) & 0xFF) as u8).collect();
+    let f1: Vec<u8> = (0..8 * rb1).map(|i| ((i * 11 + 3) & 0xFF) as u8).collect();
+    write_multi_field_st(&p, &[("f0", &[8, rb0], &f0), ("f1", &[8, rb1], &f1)]);
+    let idx = SafetensorsIndex::open(&p, false).unwrap();
+    let store = RowStore::new(
+        vec![vec![
+            idx.get("f0").unwrap().clone(),
+            idx.get("f1").unwrap().clone(),
+        ]],
+        RowStoreConfig {
+            direct_io: false,
+            max_cache_bytes: 0,
+        },
+    )
+    .unwrap();
+
+    // Invalid table_id, OOB index, overlapping field offsets, and undersized buffer all fail
+    // BEFORE zeroing or modifying any byte of destination.
+    let mut sentinel = vec![0xD2u8; 2 * (rb0 + rb1)];
+    for (tid, ids, dst_len, offs) in [
+        (9usize, &[0i64, 1][..], sentinel.len(), &[0usize, 32][..]),
+        (0, &[0, 99], sentinel.len(), &[0, 32]),
+        (0, &[0, 1], sentinel.len(), &[0, 16]),
+        (0, &[0, 1], sentinel.len() - 1, &[0, 32]),
+    ] {
+        // SAFETY: `sentinel` is a live writable buffer of `dst_len` bytes disjoint from `ids`.
+        let err =
+            unsafe { store.gather_packed_i64_raw(tid, ids, sentinel.as_mut_ptr(), dst_len, offs) };
+        assert!(matches!(err, Err(LoaderError::InvalidArgument(_))));
+        assert!(sentinel.iter().all(|&b| b == 0xD2));
+    }
+
+    // Valid gather into truly uninitialized `MaybeUninit<u8>` succeeds with exact row bytes.
+    let mut uninit = [MaybeUninit::<u8>::uninit(); 48];
+    // SAFETY: `uninit` is exclusively writable for 48 bytes (`2 * 16 + 2 * 8`).
+    unsafe {
+        store
+            .gather_packed_i64_raw(0, &[2, 5], uninit.as_mut_ptr().cast::<u8>(), 48, &[0, 32])
+            .unwrap();
+        let got: Vec<u8> = uninit.iter().map(|b| b.assume_init()).collect();
+        assert_eq!(&got[0..16], &f0[2 * rb0..3 * rb0]);
+        assert_eq!(&got[16..32], &f0[5 * rb0..6 * rb0]);
+        assert_eq!(&got[32..40], &f1[2 * rb1..3 * rb1]);
+        assert_eq!(&got[40..48], &f1[5 * rb1..6 * rb1]);
+    }
+
+    // Closed store rejects before touching destination memory.
+    store.close();
+    // SAFETY: `sentinel` is a live writable buffer.
+    let closed_err = unsafe {
+        store.gather_packed_i64_raw(0, &[0, 1], sentinel.as_mut_ptr(), sentinel.len(), &[0, 32])
+    };
+    assert!(matches!(closed_err, Err(LoaderError::State(_))));
+    assert!(sentinel.iter().all(|&b| b == 0xD2));
 }

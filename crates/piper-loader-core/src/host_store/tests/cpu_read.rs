@@ -55,20 +55,20 @@ fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero
         .read_cpu_ranges(
             &mut batch_buf,
             &[
-                CpuReadRange {
-                    id: w_new1,
+                EntrySpan {
+                    entry_id: w_new1,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: SZ,
                 },
-                CpuReadRange {
-                    id: w_new2,
+                EntrySpan {
+                    entry_id: w_new2,
                     source_offset: 0,
                     destination_offset: SZ,
                     size_bytes: SZ,
                 },
-                CpuReadRange {
-                    id: w_new3,
+                EntrySpan {
+                    entry_id: w_new3,
                     source_offset: 0,
                     destination_offset: 2 * SZ,
                     size_bytes: SZ,
@@ -89,8 +89,8 @@ fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero
     store
         .read_cpu_ranges(
             &mut one_buf,
-            &[CpuReadRange {
-                id: w_new1,
+            &[EntrySpan {
+                entry_id: w_new1,
                 source_offset: 0,
                 destination_offset: 0,
                 size_bytes: SZ,
@@ -109,8 +109,8 @@ fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero
         store
             .read_cpu_ranges(
                 &mut one_buf,
-                &[CpuReadRange {
-                    id: w_climb,
+                &[EntrySpan {
+                    entry_id: w_climb,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: SZ,
@@ -124,8 +124,8 @@ fn graph_stager_host_callback_admits_into_reserved_pinned_and_pageable_with_zero
     store
         .read_cpu_ranges(
             &mut one_buf,
-            &[CpuReadRange {
-                id: w_climb,
+            &[EntrySpan {
+                entry_id: w_climb,
                 source_offset: 0,
                 destination_offset: 0,
                 size_bytes: SZ,
@@ -194,14 +194,14 @@ fn multi_ticket_batch_sync_and_budget_shrink_preserve_host_node_eviction_and_bou
         .read_cpu_ranges(
             &mut host_buf,
             &[
-                CpuReadRange {
-                    id: w2,
+                EntrySpan {
+                    entry_id: w2,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: SZ,
                 },
-                CpuReadRange {
-                    id: w3,
+                EntrySpan {
+                    entry_id: w3,
                     source_offset: 0,
                     destination_offset: SZ,
                     size_bytes: SZ,
@@ -223,14 +223,14 @@ fn multi_ticket_batch_sync_and_budget_shrink_preserve_host_node_eviction_and_bou
         .read_cpu_ranges(
             &mut host_buf,
             &[
-                CpuReadRange {
-                    id: w2,
+                EntrySpan {
+                    entry_id: w2,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: SZ,
                 },
-                CpuReadRange {
-                    id: w3,
+                EntrySpan {
+                    entry_id: w3,
                     source_offset: 0,
                     destination_offset: SZ,
                     size_bytes: SZ,
@@ -258,8 +258,8 @@ fn multi_ticket_batch_sync_and_budget_shrink_preserve_host_node_eviction_and_bou
     store
         .read_cpu_ranges(
             &mut b0,
-            &[CpuReadRange {
-                id: w0,
+            &[EntrySpan {
+                entry_id: w0,
                 source_offset: 0,
                 destination_offset: 0,
                 size_bytes: SZ,
@@ -312,8 +312,8 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
         store
             .read_cpu_ranges(
                 &mut chunk_buf,
-                &[CpuReadRange {
-                    id: w_big,
+                &[EntrySpan {
+                    entry_id: w_big,
                     source_offset: c * SZ,
                     destination_offset: 0,
                     size_bytes: SZ,
@@ -332,8 +332,8 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
         store
             .read_cpu_ranges(
                 &mut chunk_buf,
-                &[CpuReadRange {
-                    id: w_big,
+                &[EntrySpan {
+                    entry_id: w_big,
                     source_offset: c * SZ,
                     destination_offset: 0,
                     size_bytes: SZ,
@@ -358,9 +358,9 @@ fn host_callback_partial_chunked_read_admits_full_weight_with_zero_gpu_apis() {
         .register_entry(EntryBacking::Memory(Arc::new(payload2.clone())))
         .unwrap();
     let mut batch_buf = vec![0u8; 3 * SZ];
-    let ranges: Vec<CpuReadRange> = (0..3usize)
-        .map(|c| CpuReadRange {
-            id: w_batched,
+    let ranges: Vec<EntrySpan> = (0..3usize)
+        .map(|c| EntrySpan {
+            entry_id: w_batched,
             source_offset: c * SZ,
             destination_offset: c * SZ,
             size_bytes: SZ,
@@ -434,8 +434,8 @@ fn host_callback_file_partial_chunked_read_climbs_and_admits_full_weight() {
             store
                 .read_cpu_ranges(
                     &mut buf,
-                    &[CpuReadRange {
-                        id: eid,
+                    &[EntrySpan {
+                        entry_id: eid,
                         source_offset: c * SZ,
                         destination_offset: 0,
                         size_bytes: SZ,
@@ -505,8 +505,8 @@ fn worker_pageable_promotion_with_deferred_demotes_returns_live_promoted_bytes()
     store
         .read_cpu_ranges(
             &mut out,
-            &[CpuReadRange {
-                id: w_page,
+            &[EntrySpan {
+                entry_id: w_page,
                 source_offset: 0,
                 destination_offset: 0,
                 size_bytes: SZ,
@@ -561,8 +561,8 @@ fn worker_partial_admit_caps_oversized_and_cumulative_doorbell_bytes() {
         store_big
             .read_cpu_ranges(
                 &mut out,
-                &[CpuReadRange {
-                    id: w_big,
+                &[EntrySpan {
+                    entry_id: w_big,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: SLICE,
@@ -573,8 +573,8 @@ fn worker_partial_admit_caps_oversized_and_cumulative_doorbell_bytes() {
         store_big
             .read_cpu_ranges(
                 &mut out,
-                &[CpuReadRange {
-                    id: w_big,
+                &[EntrySpan {
+                    entry_id: w_big,
                     source_offset: SLICE,
                     destination_offset: 0,
                     size_bytes: SLICE,
@@ -612,14 +612,14 @@ fn worker_partial_admit_caps_oversized_and_cumulative_doorbell_bytes() {
     store_cum.reserve_pinned_for(&[w0, w1]);
 
     let ranges = [
-        CpuReadRange {
-            id: w0,
+        EntrySpan {
+            entry_id: w0,
             source_offset: 0,
             destination_offset: 0,
             size_bytes: SLICE,
         },
-        CpuReadRange {
-            id: w1,
+        EntrySpan {
+            entry_id: w1,
             source_offset: 0,
             destination_offset: SLICE,
             size_bytes: SLICE,

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
 import math
-import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
@@ -32,6 +30,8 @@ def _validate_frozen_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
 def _validate_destination_tensor(
     destination: torch.Tensor, expected_device: str, operation: str
 ) -> None:
+    if not isinstance(destination, torch.Tensor):
+        raise TypeError(f"{operation} destination must be a torch.Tensor; got {type(destination).__name__}.")
     if destination.device.type != expected_device:
         raise ValueError(
             f"{operation} destination must live on {expected_device}; got {destination.device}."
@@ -40,14 +40,18 @@ def _validate_destination_tensor(
         raise ValueError(f"{operation} destination must not require gradients.")
     if not destination.is_contiguous():
         raise ValueError(f"{operation} destination must be contiguous.")
+    nbytes = int(destination.nbytes)
+    storage_end = destination.storage_offset() * destination.element_size() + nbytes
+    if nbytes > 0 and storage_end > destination.untyped_storage().nbytes():
+        raise ValueError(f"{operation} destination exceeds backing storage size.")
 
 
 def copy_tensor_bytes(tensor: torch.Tensor) -> bytes:
-    """Extract contiguous raw bytes from a frozen CPU tensor (zero-overhead C memcpy)."""
+    """Extract contiguous raw bytes from a frozen CPU tensor via single-boundary Rust copy."""
     contiguous = _validate_frozen_cpu_tensor(tensor)
     if contiguous.nbytes == 0:
         return b""
-    return ctypes.string_at(int(contiguous.data_ptr()), int(contiguous.nbytes))
+    return _core.copy_host_bytes(int(contiguous.data_ptr()), int(contiguous.nbytes))
 
 
 def resolve_device(device: torch.device | str) -> torch.device:
@@ -183,9 +187,6 @@ class HostStore:
             chunk_bytes,
             direct_io,
         )
-        self._file_cache_lock = threading.RLock()
-        self._file_cache: dict[_core.FileTensorIdentity, int] = {}
-        self._entry_id_to_file_key: dict[int, _core.FileTensorIdentity] = {}
 
     def _register(self, source: WeightSource) -> int:
         if isinstance(source, FileTensor):
@@ -194,15 +195,8 @@ class HostStore:
         return self._raw.register_cpu_pointer(int(contiguous.data_ptr()), int(contiguous.nbytes))
 
     def _register_cached_file(self, source: FileTensor) -> int:
-        """Deduplicate a `FileTensor` by OS identity (non-refcounted store-lifetime entry)."""
-        key = source._get_identity_key()
-        with self._file_cache_lock:
-            entry_id = self._file_cache.get(key)
-            if entry_id is None:
-                entry_id = self._register(source)
-                self._file_cache[key] = entry_id
-                self._entry_id_to_file_key[entry_id] = key
-            return entry_id
+        """Deduplicate a `FileTensor` by OS identity atomically inside Rust `HostStore`."""
+        return self._raw.register_file_tensor(source._raw, True)
 
     def _register_packed_record(
         self,
@@ -210,20 +204,19 @@ class HostStore:
         fields: Sequence[tuple[int, WeightSource]],
     ) -> int:
         file_fields: list[tuple[int, _core.FileTensor]] = []
-        memory_fields: list[tuple[int, bytes]] = []
+        memory_fields: list[tuple[int, int, int]] = []
+        keep_alive: list[torch.Tensor] = []
         for offset, source in fields:
             if isinstance(source, FileTensor):
                 file_fields.append((offset, source._raw))
             else:
-                memory_fields.append((offset, copy_tensor_bytes(source)))
+                contiguous = _validate_frozen_cpu_tensor(source)
+                keep_alive.append(contiguous)
+                memory_fields.append((offset, int(contiguous.data_ptr()), int(contiguous.nbytes)))
         return self._raw.register_packed_record(record_stride_bytes, file_fields, memory_fields)
 
     def _unregister(self, entry_id: int) -> None:
         """Unregister `entry_id`; production callers only unregister private non-cached IDs."""
-        with self._file_cache_lock:
-            key = self._entry_id_to_file_key.pop(entry_id, None)
-            if key is not None and self._file_cache.get(key) == entry_id:
-                self._file_cache.pop(key, None)
         self._raw.unregister_entry(entry_id)
 
     def _read_cpu_tensor(
@@ -241,8 +234,7 @@ class HostStore:
                 f"and dtype {dtype} ({expected}B)."
             )
         with torch.inference_mode(False):
-            # Zero-init so Rust `&mut [u8]` never observes uninitialized host memory.
-            output = torch.zeros(shape, dtype=dtype, device="cpu")
+            output = torch.empty(shape, dtype=dtype, device="cpu")
         if expected > 0:
             self._read_cpu_region((entry_id,), output, (0,))
         return output
@@ -253,6 +245,7 @@ class HostStore:
         destination: torch.Tensor,
         destination_offsets: Sequence[int],
     ) -> None:
+        """Read registered entries into a contiguous, initialized CPU `destination` tensor."""
         _validate_destination_tensor(destination, "cpu", "read_cpu_region")
         self._raw.read_cpu_region(
             entry_ids,
@@ -293,6 +286,9 @@ class HostStore:
         stream: int,
         device: torch.device | str | int | None = None,
         pinned_only: Literal[False] = False,
+        guard: _core.EntryGuard | None = None,
+        keep_alive: Sequence[object] | None = None,
+        synchronize: bool = False,
     ) -> int: ...
 
     @overload
@@ -304,6 +300,9 @@ class HostStore:
         stream: int,
         device: torch.device | str | int | None = None,
         pinned_only: bool = ...,
+        guard: _core.EntryGuard | None = None,
+        keep_alive: Sequence[object] | None = None,
+        synchronize: bool = False,
     ) -> int | None: ...
 
     def _transfer_batch_to_gpu(
@@ -314,6 +313,9 @@ class HostStore:
         stream: int,
         device: torch.device | str | int | None = None,
         pinned_only: bool = False,
+        guard: _core.EntryGuard | None = None,
+        keep_alive: Sequence[object] | None = None,
+        synchronize: bool = False,
     ) -> int | None:
         device_id = self._resolve_gpu_device_id(device, "transfer_batch_to_gpu")
         return self._raw.transfer_batch_to_gpu(
@@ -322,6 +324,9 @@ class HostStore:
             stream,
             device_id,
             pinned_only,
+            guard,
+            keep_alive,
+            synchronize,
         )
 
     def _is_all_pinned(self, entry_ids: Sequence[int]) -> bool:
@@ -349,7 +354,8 @@ class HostStore:
         self._raw.synchronize_ticket(ticket, device_id)
 
     def _create_guard(self, device: torch.device) -> _core.EntryGuard:
-        device_id = device.index if device.type == "cuda" else None
+        resolved = resolve_device(device)
+        device_id = resolved.index if resolved.type == "cuda" else None
         return _core.EntryGuard(self._raw, device_id)
 
     def set_budgets(
@@ -364,4 +370,4 @@ class HostStore:
 
     @property
     def stats(self) -> HostStoreStats:
-        return HostStoreStats(**self._raw.stats)
+        return HostStoreStats(*self._raw.stats)

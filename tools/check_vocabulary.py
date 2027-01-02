@@ -3,11 +3,13 @@
 Lightweight bi-directional sign-off tripwire driven by ``vocabulary/*.toml``:
 - Validates TOML structure, single-line definitions, alphabetical cluster ordering, and uniqueness
 - Maps every production Python (`.py`/`.pyi`) and Rust (`.rs`) file to its ``architecture.toml`` component
-- Forward check 1: flags any leading word on functions/methods crossing 2+ components
-  not defined in ``vocabulary/verbs.toml``
-- Forward check 2: flags any declared identifier word crossing 3+ components
-  not defined in ``vocabulary/verbs.toml`` or ``vocabulary/terms.toml``
-- Reverse check: flags any dictionary entry no longer used anywhere in production code
+- Forward check 1: flags any leading word on non-``_``-private functions/methods crossing 2+ components
+  not defined in ``vocabulary/verbs.toml`` (exempting Rust ``as``/``from``/``into``/``to`` conversions,
+  Rust ``&self -> T`` and ``.pyi`` ``(self) -> T`` getters, and standard Python/PyTorch noun methods)
+- Forward check 2: flags any non-``_``-private module/class/function/method/type declaration token
+  crossing 3+ components not defined in ``vocabulary/*.toml`` (excluding function parameter names,
+  local attributes, ``_``-private helpers, and common English stop-words)
+- Reverse check: flags any dictionary entry no longer used anywhere across all declared production tokens
 - Report mode (``--report``): dumps the full empirical cross-component inventory
 """
 
@@ -22,8 +24,25 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MANIFEST = REPO_ROOT / "architecture.toml"
+_REPO_ROOT_STR = str(Path(__file__).resolve().parents[1])
+if __package__ in {None, ""} and _REPO_ROOT_STR not in sys.path:
+    sys.path.insert(0, _REPO_ROOT_STR)
+
+from tools._scan import (  # noqa: E402
+    DEFAULT_MANIFEST,
+    REPO_ROOT,
+    RUST_BRACKETS,
+    discover_source_files,
+    find_token,
+    load_source_layout,
+    map_files_to_components,
+    skip_cfg_test_item,
+    skip_group,
+    skip_rust_attrs,
+    skip_rust_qualifiers,
+    tokenize_rust,
+)
+
 DEFAULT_VOCABULARY_DIR = REPO_ROOT / "vocabulary"
 
 VERBS_FILENAME = "verbs.toml"
@@ -43,6 +62,17 @@ _MIXED_CASE_TOKENS: tuple[tuple[str, str], ...] = (
 )
 _EXPLICIT_PLURALS: dict[str, str] = {"axes": "axis", "ids": "id", "indices": "index"}
 _PY_PROPERTY_DECORATORS: frozenset[str] = frozenset({"property", "cached_property", "setter", "deleter"})
+_PY_NON_INSTANCE_DECORATORS: frozenset[str] = frozenset({"staticmethod", "classmethod"})
+# Standard Python mapping/PyTorch/collection zero-arg noun methods exempt from leading-verb checks.
+_STANDARD_NOUN_METHODS: frozenset[str] = frozenset({"numel", "keys", "values", "items", "live_ids"})
+
+# Common English prepositions, conjunctions, and generic quantifiers that carry no domain-specific
+# meaning and should not force stop-word entries into vocabulary/terms.toml.
+_SHARED_WORD_STOP_WORDS: frozenset[str] = frozenset({
+    "all", "and", "as", "at", "by", "first", "for", "from", "if", "in",
+    "into", "new", "next", "no", "not", "of", "on", "only", "or", "per",
+    "seen", "the", "to", "up", "with",
+})
 
 # Standard Rust traits whose method names are pinned by the Rust standard library.
 _RUST_STD_TRAITS: frozenset[str] = frozenset({
@@ -50,23 +80,10 @@ _RUST_STD_TRAITS: frozenset[str] = frozenset({
     "Display", "Drop", "Eq", "Error", "From", "Hash", "Into", "IntoIterator",
     "Iterator", "Ord", "PartialEq", "PartialOrd", "Send", "Sync", "TryFrom", "TryInto",
 })
-_RUST_EXEMPT_LEADING_FNS: frozenset[str] = frozenset({"new"})
+_RUST_EXEMPT_LEADING_FNS: frozenset[str] = frozenset({"new"}) | _STANDARD_NOUN_METHODS
+_RUST_CONVERSION_PREFIXES: frozenset[str] = frozenset({"as", "from", "into", "to"})
 _RUST_PYO3_SKIP_LEADING_ATTRS: frozenset[str] = frozenset({"getter", "setter", "new"})
-_RUST_BRACKETS: dict[str, str] = {"(": ")", "[": "]", "{": "}", "#[": "]", "#![": "]"}
-_RUST_CLOSERS: frozenset[str] = frozenset({")", "]", "}"})
-_RUST_SEMI_KEYWORDS: frozenset[str] = frozenset({"use", "static", "type", "let"})
-_RUST_ITEM_KEYWORDS = frozenset({"mod", "fn", "struct", "enum", "trait", "impl", "extern", "union", "macro_rules"})
-_RUST_CONST_FN_NEXT: frozenset[str] = frozenset({"fn", "unsafe", "extern"})
 _RUST_DECL_KEYWORDS: frozenset[str] = frozenset({"struct", "enum", "trait", "type", "const", "static"})
-
-_RUST_COMMENT_OR_LIT_RE = re.compile(
-    r"/\*"
-    r"|//[^\n]*"
-    r'|(?<![A-Za-z0-9_])[bc]?r(#*)"[\s\S]*?"\1'
-    r'|(?<![A-Za-z0-9_])[bc]?"(?:\\[\s\S]|[^"\\])*"'
-    r"|(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'"
-)
-_RUST_TOKEN_RE = re.compile(r"#!\[|#\[|->|=>|::|'[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*|[{}()\[\]<>;,:!=&*]")
 
 
 @dataclass(frozen=True)
@@ -94,16 +111,23 @@ class _TokenBucket:
 class _FileRecorder:
     rel_posix: str
     component: str
-    words: _TokenBucket
-    leading: _TokenBucket
+    required_words: _TokenBucket
+    required_leading: _TokenBucket
+    all_words: _TokenBucket
 
-    def word(self, ident: str) -> None:
-        for token in split_identifier(ident):
-            self.words.add(token, self.component, ident)
+    def word(self, ident: str, *, required: bool = True) -> None:
+        tokens = split_identifier(ident)
+        for token in tokens:
+            self.all_words.add(token, self.component, ident)
+        if required and not ident.startswith("_") and not _is_dunder(ident):
+            for token in tokens:
+                self.required_words.add(token, self.component, ident)
 
     def lead(self, fn_name: str) -> None:
+        if fn_name.startswith("_") or _is_dunder(fn_name):
+            return
         if tokens := split_identifier(fn_name):
-            self.leading.add(tokens[0], self.component, f"{self.rel_posix}:{fn_name}")
+            self.required_leading.add(tokens[0], self.component, f"{self.rel_posix}:{fn_name}")
 
 
 def split_identifier(name: str) -> list[str]:
@@ -156,134 +180,7 @@ def _is_dunder(name: str) -> bool:
     return len(name) >= 4 and name.startswith("__") and name.endswith("__")
 
 
-# --- Manifest & file discovery ------------------------------------------------
-
-
-def _require_str(mapping: dict[str, object], key: str, section: str) -> str:
-    value = mapping.get(key)
-    if not isinstance(value, str) or not value.strip("/"):
-        raise ValueError(f"{section}: '{key}' must be a non-empty string")
-    return value.strip("/")
-
-
-def _load_manifest_files(manifest_path: Path, repo_root: Path) -> tuple[list[tuple[Path, str, str]], list[str]]:
-    """Validate ``architecture.toml`` roots/components and map every production file."""
-    raw = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-    py_root = _require_str(raw, "python_root", "architecture.toml")
-    core_root = _require_str(raw, "rust_core_root", "architecture.toml")
-    ffi_root = _require_str(raw, "rust_ffi_root", "architecture.toml")
-
-    components_raw = raw.get("components", {})
-    if not isinstance(components_raw, dict):
-        raise ValueError("architecture.toml: [components] must be a table")
-    comp_paths: dict[str, tuple[str, ...]] = {}
-    for name, body in components_raw.items():
-        sec = f"architecture.toml [components.{name}]"
-        if not isinstance(body, dict) or ("path" in body) == ("paths" in body):
-            raise ValueError(f"{sec}: must be a table setting exactly one of 'path' or 'paths'")
-        if "path" in body:
-            comp_paths[name] = (_require_str(body, "path", sec),)
-        else:
-            vals = body["paths"]
-            if not isinstance(vals, list) or not vals or not all(isinstance(p, str) and p.strip("/") for p in vals):
-                raise ValueError(f"{sec}: 'paths' must be a non-empty list of strings")
-            comp_paths[name] = tuple(p.strip("/") for p in vals)
-
-    def rust_files(crate_dir: Path, *, include_lib: bool) -> list[Path]:
-        if not crate_dir.is_dir():
-            return []
-        return [
-            p
-            for p in sorted(crate_dir.rglob("*.rs"))
-            if (include_lib or p.relative_to(crate_dir).as_posix() != "lib.rs")
-            and p.name != "tests.rs"
-            and "tests" not in p.relative_to(crate_dir).parts[:-1]
-        ]
-
-    py_dir = repo_root / py_root
-    all_files = [
-        *(sorted((*py_dir.rglob("*.py"), *py_dir.rglob("*.pyi"))) if py_dir.is_dir() else []),
-        *rust_files(repo_root / ffi_root, include_lib=True),
-        *rust_files(repo_root / core_root, include_lib=False),
-    ]
-
-    mapped: list[tuple[Path, str, str]] = []
-    errors: list[str] = []
-    for path in all_files:
-        rel = path.relative_to(repo_root).as_posix()
-        matched = [c for c, specs in comp_paths.items() if any(rel == s or rel.startswith(f"{s}/") for s in specs)]
-        if not matched:
-            errors.append(f"unregistered source file in architecture.toml: {rel}")
-        elif len(matched) > 1:
-            errors.append(f"ambiguous ownership in architecture.toml for {rel}: matched {', '.join(sorted(matched))}")
-        else:
-            mapped.append((path, rel, matched[0]))
-    return mapped, errors
-
-
-# --- Rust token-stream declaration extractor ----------------------------------
-
-
-def _strip_rust_comments_and_strings(src: str) -> str:
-    """Replace Rust comments (including nested ``/* */``) and string/char literals with spaces."""
-    out: list[str] = []
-    pos, n = 0, len(src)
-    while (match := _RUST_COMMENT_OR_LIT_RE.search(src, pos)) is not None:
-        out.extend((src[pos : match.start()], " "))
-        if match.group(0) == "/*":
-            depth, i = 1, match.end()
-            while i < n and depth > 0:
-                if src[i : i + 2] == "/*":
-                    depth, i = depth + 1, i + 2
-                elif src[i : i + 2] == "*/":
-                    depth, i = depth - 1, i + 2
-                else:
-                    i += 1
-            pos = i
-        else:
-            pos = match.end()
-    out.append(src[pos:])
-    return "".join(out)
-
-
-def _skip_group(tokens: list[str], i: int) -> int:
-    """Return index just past the matching closing delimiter for ``tokens[i]``."""
-    open_tok = tokens[i]
-    close = ">" if open_tok == "<" else _RUST_BRACKETS[open_tok]
-    nested_angles = open_tok == "<"
-    i += 1
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok == close:
-            return i + 1
-        i = _skip_group(tokens, i) if (tok in _RUST_BRACKETS or (nested_angles and tok == "<")) else i + 1
-    return len(tokens)
-
-
-def _find_token(tokens: list[str], i: int, stops: frozenset[str], *, angles: bool = True) -> int:
-    """Advance past balanced groups until a token in ``stops`` (or end of ``tokens``)."""
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok in stops:
-            return i
-        i = _skip_group(tokens, i) if (tok in _RUST_BRACKETS or (angles and tok == "<")) else i + 1
-    return len(tokens)
-
-
-def _skip_rust_attrs(tokens: list[str], i: int, pending_attrs: set[str] | None = None) -> tuple[int, bool]:
-    """Skip consecutive ``#[...]`` attributes, collecting leaf names and flagging ``#[cfg(test)]``."""
-    is_cfg_test = False
-    while i < len(tokens) and tokens[i] == "#[":
-        end = _skip_group(tokens, i)
-        inner = tokens[i + 1 : end - 1]
-        if inner == ["cfg", "(", "test", ")"]:
-            is_cfg_test = True
-        elif pending_attrs is not None:
-            head_end = _find_token(inner, 0, frozenset({"(", "="}), angles=False)
-            if head_end > 0 and inner[head_end - 1].isidentifier():
-                pending_attrs.add(inner[head_end - 1])
-        i = end
-    return i, is_cfg_test
+# --- Rust declaration extractor (shared token stream from tools/_scan.py) -----
 
 
 def _extract_rust_named_fields(tokens: list[str]) -> list[str]:
@@ -291,10 +188,10 @@ def _extract_rust_named_fields(tokens: list[str]) -> list[str]:
     names: list[str] = []
     i, n = 0, len(tokens)
     while i < n:
-        end = _find_token(tokens, i, frozenset({","}), angles=True)
-        j, is_cfg_test = _skip_rust_attrs(tokens, i)
+        end = find_token(tokens, i, frozenset({","}), angles=True)
+        j, is_cfg_test = skip_rust_attrs(tokens, i)
         if not is_cfg_test and j < end:
-            colon = _find_token(tokens, j, frozenset({":", ","}), angles=True)
+            colon = find_token(tokens, j, frozenset({":", ","}), angles=True)
             if j < colon < end and tokens[colon - 1].isidentifier() and tokens[colon - 1] not in {"self", "_"}:
                 names.append(tokens[colon - 1])
         i = end + 1
@@ -306,7 +203,7 @@ def _extract_rust_enum_members(tokens: list[str]) -> list[str]:
     names: list[str] = []
     i, n = 0, len(tokens)
     while i < n:
-        i, is_cfg_test = _skip_rust_attrs(tokens, i)
+        i, is_cfg_test = skip_rust_attrs(tokens, i)
         if i >= n:
             break
         if tokens[i].isidentifier():
@@ -314,49 +211,31 @@ def _extract_rust_enum_members(tokens: list[str]) -> list[str]:
                 names.append(tokens[i])
             i += 1
             if i < n and tokens[i] == "{":
-                end = _skip_group(tokens, i)
+                end = skip_group(tokens, i)
                 if not is_cfg_test:
                     names.extend(_extract_rust_named_fields(tokens[i + 1 : end - 1]))
                 i = end
         while i < n and tokens[i] != ",":
-            if tokens[i] in _RUST_BRACKETS:
-                i = _skip_group(tokens, i)
+            if tokens[i] in RUST_BRACKETS:
+                i = skip_group(tokens, i)
             elif tokens[i] == "::" and i + 1 < n and tokens[i + 1] == "<":
-                i = _skip_group(tokens, i + 1)
+                i = skip_group(tokens, i + 1)
             else:
                 i += 1
         i += 1
     return names
 
 
-def _skip_rust_qualifiers(tokens: list[str], i: int) -> int:
-    """Skip leading visibility/item qualifiers (``pub(...)``, ``async``, ``unsafe``, ``extern``, ``const fn``)."""
-    n = len(tokens)
-    while i < n:
-        tok, nxt = tokens[i], (tokens[i + 1] if i + 1 < n else "")
-        if tok == "pub":
-            i = _skip_group(tokens, i + 1) if nxt == "(" else i + 1
-        elif (
-            tok in {"default", "async", "unsafe"}
-            or (tok == "extern" and nxt != "{")
-            or (tok == "const" and nxt in _RUST_CONST_FN_NEXT)
-        ):
-            i += 1
-        else:
-            break
-    return i
-
-
 def _is_rust_std_trait_impl(tokens: list[str], impl_pos: int, brace_pos: int) -> bool:
     j = impl_pos + 1
     if j < brace_pos and tokens[j] == "<":
-        j = _skip_group(tokens, j)
+        j = skip_group(tokens, j)
     if j < brace_pos and tokens[j] == "!":
         j += 1
-    for_pos = _find_token(tokens, j, frozenset({"for", "where", "{"}), angles=True)
+    for_pos = find_token(tokens, j, frozenset({"for", "where", "{"}), angles=True)
     if for_pos >= brace_pos or tokens[for_pos] != "for":
         return False
-    path_end = _find_token(tokens, j, frozenset({"<", "for"}), angles=False)
+    path_end = find_token(tokens, j, frozenset({"<", "for"}), angles=False)
     idents = [t for t in tokens[j:path_end] if t.isidentifier()]
     return bool(idents) and idents[-1] in _RUST_STD_TRAITS
 
@@ -365,29 +244,8 @@ def _is_rust_infallible_getter(tokens: list[str], rp: int, param_toks: list[str]
     """Return True for ``fn name(&self) -> T`` zero-arg non-unit, non-Result accessors."""
     if param_toks not in (["&", "self"], ["&", "self", ","]) or rp >= len(tokens) or tokens[rp] != "->":
         return False
-    ret = tokens[rp + 1 : _find_token(tokens, rp + 1, frozenset({"{", ";", "where"}), angles=True)]
+    ret = tokens[rp + 1 : find_token(tokens, rp + 1, frozenset({"{", ";", "where"}), angles=True)]
     return bool(ret) and ret != ["(", ")"] and not any(t.isidentifier() and t.endswith("Result") for t in ret)
-
-
-def _skip_cfg_test_item(tokens: list[str], i: int) -> int:
-    n = len(tokens)
-    q = _skip_rust_qualifiers(tokens, i)
-    if q >= n:
-        return n
-    kw = tokens[q]
-    if kw in _RUST_SEMI_KEYWORDS or (kw == "const" and (q + 1 >= n or tokens[q + 1] not in _RUST_CONST_FN_NEXT)):
-        stops, angles = frozenset({";"}), False
-    elif kw in _RUST_ITEM_KEYWORDS:
-        stops, angles = frozenset({"{", ";"}), True
-    else:
-        stops, angles = frozenset({"{", ";", ","}), False
-    stop = _find_token(tokens, q, stops | _RUST_CLOSERS, angles=angles)
-    if stop >= n or tokens[stop] in _RUST_CLOSERS:
-        return stop
-    if tokens[stop] == "{":
-        end = _skip_group(tokens, stop)
-        return _skip_cfg_test_item(tokens, end + 1) if end < n and tokens[end] == "else" else end
-    return stop + 1
 
 
 def _consume_rust_fn(
@@ -397,21 +255,24 @@ def _consume_rust_fn(
     if j + 1 >= n or not tokens[j + 1].isidentifier():
         return None
     fn_name = tokens[j + 1]
-    k = _skip_group(tokens, j + 2) if j + 2 < n and tokens[j + 2] == "<" else j + 2
+    k = skip_group(tokens, j + 2) if j + 2 < n and tokens[j + 2] == "<" else j + 2
     if k >= n or tokens[k] != "(":
         return None
-    rp = _skip_group(tokens, k)
+    rp = skip_group(tokens, k)
     param_toks = tokens[k + 1 : rp - 1]
     if not _is_dunder(fn_name) and not in_std:
         rec.word(fn_name)
+        lead_tokens = split_identifier(fn_name)
+        is_conversion = bool(lead_tokens) and lead_tokens[0] in _RUST_CONVERSION_PREFIXES
         if not (
             fn_name in _RUST_EXEMPT_LEADING_FNS
+            or is_conversion
             or bool(attrs & _RUST_PYO3_SKIP_LEADING_ATTRS)
             or _is_rust_infallible_getter(tokens, rp, param_toks)
         ):
             rec.lead(fn_name)
     for pname in _extract_rust_named_fields(param_toks):
-        rec.word(pname)
+        rec.word(pname, required=False)
     return rp, False
 
 
@@ -420,17 +281,19 @@ def _consume_rust_type_decl(tokens: list[str], j: int, rec: _FileRecorder) -> tu
     k = j + 2 if (kw == "static" and j + 1 < n and tokens[j + 1] == "mut") else j + 1
     if k >= n or not tokens[k].isidentifier():
         return None
-    rec.word(tokens[k])
-    k = _skip_group(tokens, k + 1) if k + 1 < n and tokens[k + 1] == "<" else k + 1
+    decl_name = tokens[k]
+    decl_public = not decl_name.startswith("_")
+    rec.word(decl_name, required=decl_public)
+    k = skip_group(tokens, k + 1) if k + 1 < n and tokens[k + 1] == "<" else k + 1
     if kw == "struct" and k < n and tokens[k] == "(":
-        return _skip_group(tokens, k), False
+        return skip_group(tokens, k), False
     if kw in {"struct", "enum"}:
-        stop = _find_token(tokens, k, frozenset({"{", ";"}), angles=True)
+        stop = find_token(tokens, k, frozenset({"{", ";"}), angles=True)
         if stop < n and tokens[stop] == "{":
-            end = _skip_group(tokens, stop)
+            end = skip_group(tokens, stop)
             extract = _extract_rust_named_fields if kw == "struct" else _extract_rust_enum_members
             for member in extract(tokens[stop + 1 : end - 1]):
-                rec.word(member)
+                rec.word(member, required=decl_public)
             return end, True
         return stop, False
     return k, False
@@ -441,11 +304,11 @@ def _scan_rust_decl(
 ) -> tuple[int, bool] | None:
     n, kw = len(tokens), tokens[j]
     if kw == "extern" and j + 1 < n and tokens[j + 1] == "{":
-        return _skip_group(tokens, j + 1), True
+        return skip_group(tokens, j + 1), True
     if kw == "macro_rules" and j + 2 < n and tokens[j + 1] == "!" and tokens[j + 2].isidentifier():
         rec.word(tokens[j + 2])
         body = j + 3
-        return (_skip_group(tokens, body) if body < n and tokens[body] in _RUST_BRACKETS else body), True
+        return (skip_group(tokens, body) if body < n and tokens[body] in RUST_BRACKETS else body), True
     if kw == "fn":
         return _consume_rust_fn(tokens, j, attrs, in_std, rec)
     if kw in _RUST_DECL_KEYWORDS:
@@ -455,7 +318,7 @@ def _scan_rust_decl(
 
 def _scan_rust_source(source: str, rec: _FileRecorder) -> None:
     """Tokenize and extract declared Rust identifiers and leading fn names from one ``.rs`` file."""
-    tokens = _RUST_TOKEN_RE.findall(_strip_rust_comments_and_strings(source))
+    tokens = tokenize_rust(source)
     n, i, brace_depth = len(tokens), 0, 0
     impl_stack: list[tuple[int, bool]] = []
     pending_attrs: set[str] = set()
@@ -464,12 +327,12 @@ def _scan_rust_source(source: str, rec: _FileRecorder) -> None:
     while i < n:
         tok = tokens[i]
         if tok == "#![":
-            i = _skip_group(tokens, i)
+            i = skip_group(tokens, i)
             continue
         if tok == "#[":
-            i, is_cfg_test = _skip_rust_attrs(tokens, i, pending_attrs)
+            i, is_cfg_test = skip_rust_attrs(tokens, i, pending_attrs)
             if is_cfg_test:
-                i = _skip_cfg_test_item(tokens, i)
+                i = skip_cfg_test_item(tokens, i)
                 pending_attrs.clear()
                 at_item_start = True
             continue
@@ -484,10 +347,10 @@ def _scan_rust_source(source: str, rec: _FileRecorder) -> None:
             at_item_start, i = True, i + 1
             continue
 
-        if at_item_start and (j := _skip_rust_qualifiers(tokens, i)) < n:
+        if at_item_start and (j := skip_rust_qualifiers(tokens, i)) < n:
             if (
                 tokens[j] == "impl"
-                and (brace := _find_token(tokens, j + 1, frozenset({"{", ";"}), angles=True)) < n
+                and (brace := find_token(tokens, j + 1, frozenset({"{", ";"}), angles=True)) < n
                 and tokens[brace] == "{"
             ):
                 impl_stack.append((brace_depth, _is_rust_std_trait_impl(tokens, j, brace)))
@@ -507,13 +370,36 @@ def _scan_rust_source(source: str, rec: _FileRecorder) -> None:
 # --- Python AST extraction ----------------------------------------------------
 
 
-def _is_py_property_like(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+def _py_decorator_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    names: set[str] = set()
     for dec in node.decorator_list:
         target = dec.func if isinstance(dec, ast.Call) else dec
-        name = target.id if isinstance(target, ast.Name) else (target.attr if isinstance(target, ast.Attribute) else "")
-        if name in _PY_PROPERTY_DECORATORS:
-            return True
-    return False
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, ast.Attribute):
+            names.add(target.attr)
+    return names
+
+
+def _is_pyi_getter(fn: ast.FunctionDef | ast.AsyncFunctionDef, dec_names: set[str]) -> bool:
+    """Return True for ``.pyi`` zero-arg non-None instance getters (symmetric with Rust ``&self -> T``)."""
+    if dec_names & _PY_NON_INSTANCE_DECORATORS:
+        return False
+    pos = (*fn.args.posonlyargs, *fn.args.args)
+    if (
+        len(pos) != 1
+        or pos[0].arg != "self"
+        or fn.args.kwonlyargs
+        or fn.args.vararg is not None
+        or fn.args.kwarg is not None
+    ):
+        return False
+    ret = fn.returns
+    if ret is None:
+        return False
+    if isinstance(ret, ast.Constant) and ret.value is None:
+        return False
+    return not (isinstance(ret, ast.Name) and ret.id == "None")
 
 
 def _self_attr(target: ast.expr) -> str | None:
@@ -527,68 +413,99 @@ def _self_attr(target: ast.expr) -> str | None:
     return None
 
 
-def _extract_py_idents(node: ast.AST) -> list[str]:
-    names: list[str] = []
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        if not _is_dunder(node.name):
-            names.append(node.name)
-        args = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
-        names.extend(a.arg for a in args if a.arg not in {"self", "cls"})
-        names.extend(e.arg for e in (node.args.vararg, node.args.kwarg) if e is not None)
-    elif isinstance(node, ast.ClassDef):
-        names.append(node.name)
-    elif isinstance(node, ast.TypeAlias):
-        names.append(node.name.id)
-    elif isinstance(node, ast.AnnAssign):
-        if isinstance(node.target, ast.Name) and not _is_dunder(node.target.id):
-            names.append(node.target.id)
-        elif (attr := _self_attr(node.target)) is not None:
-            names.append(attr)
-    elif isinstance(node, ast.Assign):
-        names.extend(attr for t in node.targets if (attr := _self_attr(t)) is not None)
-    return names
+def _record_py_fn_args(node: ast.FunctionDef | ast.AsyncFunctionDef, rec: _FileRecorder) -> None:
+    for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+        if arg.arg not in {"self", "cls"}:
+            rec.word(arg.arg, required=False)
+    for extra in (node.args.vararg, node.args.kwarg):
+        if extra is not None:
+            rec.word(extra.arg, required=False)
 
 
-def _scan_python_source(source: str, rec: _FileRecorder) -> None:
+def _record_py_liveness(node: ast.AST, rec: _FileRecorder) -> None:
+    """Record all declared identifiers inside a function or control-flow subtree for liveness only."""
+    for sub in ast.walk(node):
+        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not _is_dunder(sub.name):
+                rec.word(sub.name, required=False)
+            _record_py_fn_args(sub, rec)
+        elif isinstance(sub, ast.ClassDef):
+            rec.word(sub.name, required=False)
+        elif isinstance(sub, ast.TypeAlias):
+            rec.word(sub.name.id, required=False)
+        elif isinstance(sub, ast.AnnAssign):
+            name = sub.target.id if isinstance(sub.target, ast.Name) else _self_attr(sub.target)
+            if name is not None and not _is_dunder(name):
+                rec.word(name, required=False)
+        elif isinstance(sub, ast.Assign):
+            for target in sub.targets:
+                if (attr := _self_attr(target)) is not None:
+                    rec.word(attr, required=False)
+
+
+def _scan_py_scope(
+    stmts: list[ast.stmt],
+    rec: _FileRecorder,
+    *,
+    in_class: bool,
+    is_public: bool,
+    is_stub: bool,
+) -> None:
+    for node in stmts:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            pub_fn = is_public and not node.name.startswith("_")
+            if not _is_dunder(node.name):
+                rec.word(node.name, required=pub_fn)
+                dec_names = _py_decorator_names(node)
+                is_exempt = in_class and (
+                    node.name in _STANDARD_NOUN_METHODS or (is_stub and _is_pyi_getter(node, dec_names))
+                )
+                if pub_fn and not (dec_names & _PY_PROPERTY_DECORATORS) and not is_exempt:
+                    rec.lead(node.name)
+            _record_py_fn_args(node, rec)
+            for body_stmt in node.body:
+                _record_py_liveness(body_stmt, rec)
+        elif isinstance(node, ast.ClassDef):
+            pub_cls = is_public and not node.name.startswith("_")
+            rec.word(node.name, required=pub_cls)
+            _scan_py_scope(node.body, rec, in_class=True, is_public=pub_cls, is_stub=is_stub)
+        elif isinstance(node, ast.TypeAlias):
+            rec.word(node.name.id, required=is_public)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and not _is_dunder(node.target.id):
+            rec.word(node.target.id, required=is_public)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and not _is_dunder(target.id):
+                    rec.word(target.id, required=is_public)
+        else:
+            _record_py_liveness(node, rec)
+
+
+def _scan_python_source(source: str, rec: _FileRecorder, *, is_stub: bool = False) -> None:
     tree = ast.parse(source, filename=rec.rel_posix)
-    for node in tree.body:
-        fns = (
-            [node]
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            else [item for item in node.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))]
-            if isinstance(node, ast.ClassDef)
-            else []
-        )
-        for fn in fns:
-            if not (_is_dunder(fn.name) or _is_py_property_like(fn)):
-                rec.lead(fn.name)
-
-    for body in (tree.body, *(n.body for n in ast.walk(tree) if isinstance(n, ast.ClassDef))):
-        for stmt in body:
-            if isinstance(stmt, ast.Assign):
-                for target in stmt.targets:
-                    if isinstance(target, ast.Name) and not _is_dunder(target.id):
-                        rec.word(target.id)
-
-    for node in ast.walk(tree):
-        for ident in _extract_py_idents(node):
-            rec.word(ident)
+    _scan_py_scope(tree.body, rec, in_class=False, is_public=True, is_stub=is_stub)
 
 
 # --- Dictionary loading, checking, and reporting ------------------------------
 
 
-def _scan_repo(manifest_path: Path, repo_root: Path) -> tuple[_TokenBucket, _TokenBucket, list[str]]:
-    mapped, manifest_errors = _load_manifest_files(manifest_path, repo_root)
-    words, leading = _TokenBucket(), _TokenBucket()
+def _scan_repo(
+    manifest_path: Path, repo_root: Path
+) -> tuple[_TokenBucket, _TokenBucket, _TokenBucket, list[str]]:
+    layout = load_source_layout(manifest_path)
+    py_files, ffi_files, core_files = discover_source_files(layout, repo_root)
+    mapped, manifest_errors = map_files_to_components(
+        [*py_files, *ffi_files, *core_files], layout.component_paths, repo_root
+    )
+    required_words, required_leading, all_words = _TokenBucket(), _TokenBucket(), _TokenBucket()
     for path, rel_posix, component in mapped:
-        rec = _FileRecorder(rel_posix, component, words, leading)
+        rec = _FileRecorder(rel_posix, component, required_words, required_leading, all_words)
         source = path.read_text(encoding="utf-8")
         if path.suffix in {".py", ".pyi"}:
-            _scan_python_source(source, rec)
+            _scan_python_source(source, rec, is_stub=path.suffix == ".pyi")
         elif path.suffix == ".rs":
             _scan_rust_source(source, rec)
-    return words, leading, manifest_errors
+    return required_words, required_leading, all_words, manifest_errors
 
 
 def _load_cluster(
@@ -658,9 +575,15 @@ def _load_dictionaries(
     return entries, frozenset(verbs), issues, unreadable
 
 
-def _group_uncovered(bucket: _TokenBucket, entry_set: frozenset[str]) -> _TokenBucket:
+def _group_uncovered(
+    bucket: _TokenBucket,
+    entry_set: frozenset[str],
+    ignored: frozenset[str] = frozenset(),
+) -> _TokenBucket:
     """Fold uncovered tokens with regular inflections so inflected variants share component counts."""
-    uncovered = frozenset(w for w in bucket.components if _resolve_entry(w, entry_set) is None)
+    uncovered = frozenset(
+        w for w in bucket.components if w not in ignored and _resolve_entry(w, entry_set) is None
+    )
     grouped = _TokenBucket()
     for word in sorted(uncovered):
         root = next((base for base in _inflection_bases(word) if base in uncovered), word)
@@ -685,13 +608,13 @@ def check_vocabulary(
         return [*issues, VocabularyIssue("schema", f"manifest does not exist: {manifest_path}")]
 
     try:
-        words, leading_raw, manifest_errors = _scan_repo(manifest_path, resolved_root)
+        required_words, leading_raw, all_words, manifest_errors = _scan_repo(manifest_path, resolved_root)
     except (tomllib.TOMLDecodeError, ValueError) as exc:
         return [*issues, VocabularyIssue("schema", f"invalid manifest {manifest_path.name}: {exc}")]
     issues.extend(VocabularyIssue("schema", msg) for msg in manifest_errors)
 
     entry_set = frozenset(entries)
-    used_entries = {m for word in words.components if (m := _resolve_entry(word, entry_set)) is not None}
+    used_entries = {m for word in all_words.components if (m := _resolve_entry(word, entry_set)) is not None}
 
     leading = _group_uncovered(leading_raw, verb_entries)
     for lead, comps in sorted(leading.components.items()):
@@ -706,7 +629,7 @@ def check_vocabulary(
                 )
             )
 
-    shared = _group_uncovered(words, entry_set)
+    shared = _group_uncovered(required_words, entry_set, ignored=_SHARED_WORD_STOP_WORDS)
     for word, comps in sorted(shared.components.items()):
         if len(comps) >= MIN_SHARED_WORD_COMPONENTS:
             issues.append(
@@ -732,7 +655,7 @@ def format_report(
 ) -> str:
     """Render an empirical cross-component vocabulary inventory for auditing or seeding."""
     resolved_root = repo_root if repo_root is not None else manifest_path.resolve().parent
-    words, leading_raw, _ = _scan_repo(manifest_path, resolved_root)
+    required_words, leading_raw, _, _ = _scan_repo(manifest_path, resolved_root)
     entry_set: frozenset[str] = frozenset()
     verb_entries: frozenset[str] = frozenset()
     if vocabulary_dir.is_dir():
@@ -741,7 +664,7 @@ def format_report(
             entry_set, verb_entries = frozenset(entries), loaded_verbs
 
     leading = _group_uncovered(leading_raw, verb_entries)
-    shared = _group_uncovered(words, entry_set)
+    shared = _group_uncovered(required_words, entry_set, ignored=_SHARED_WORD_STOP_WORDS)
     lead_rows = sorted(
         ((w, c) for w, c in leading.components.items() if len(c) >= MIN_LEADING_VERB_COMPONENTS),
         key=lambda item: (-len(item[1]), item[0]),
@@ -754,7 +677,7 @@ def format_report(
     near_rows = sorted(w for w, c in shared.components.items() if len(c) == near_min)
 
     lines = [
-        f"Total distinct tokens across declared identifiers: {len(words.components)}",
+        f"Total distinct tokens across non-private declarations: {len(required_words.components)}",
         f"Uncovered leading function words (>= {MIN_LEADING_VERB_COMPONENTS} components): {len(lead_rows)}",
         f"Uncovered shared identifier words (>= {MIN_SHARED_WORD_COMPONENTS} components): {len(shared_rows)}",
         "",

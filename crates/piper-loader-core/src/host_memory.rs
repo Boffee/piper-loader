@@ -28,6 +28,16 @@ pub fn get_os_page_bytes() -> usize {
     }
 }
 
+/// Round `size` up to a multiple of power-of-two `align`, returning `None` on overflow.
+#[must_use]
+pub(crate) const fn checked_align_up(size: usize, align: usize) -> Option<usize> {
+    debug_assert!(align.is_power_of_two());
+    match size.checked_add(align - 1) {
+        Some(rounded) => Some(rounded & !(align - 1)),
+        None => None,
+    }
+}
+
 /// Round `size` up to a multiple of `align` (must be power of two).
 #[must_use]
 pub const fn align_up(size: usize, align: usize) -> usize {
@@ -45,23 +55,31 @@ pub const fn align_down(size: usize, align: usize) -> usize {
 /// Minimum host chunk/span alignment granularity (4 KiB).
 pub(crate) const SPAN_ALIGNMENT: usize = 4096;
 
+/// Return `(page_bytes, max_size_bytes)` where `page_bytes = get_os_page_bytes().max(4096)`
+/// and `max_size_bytes` is the largest byte size that aligns up to `page_bytes` within `isize::MAX`.
+#[must_use]
+pub(crate) fn resolve_os_page_limit() -> (usize, usize) {
+    let page = get_os_page_bytes().max(SPAN_ALIGNMENT);
+    let max_size_bytes = (isize::MAX as usize) - (page - 1);
+    (page, max_size_bytes)
+}
+
 /// Round `nbytes.max(1)` up to `SPAN_ALIGNMENT`, returning `None` if it would
 /// overflow or exceed `isize::MAX`.
 #[must_use]
 pub(crate) fn checked_align_span(nbytes: usize) -> Option<usize> {
-    let max_span = (isize::MAX as usize) - (SPAN_ALIGNMENT - 1);
-    let clamped = nbytes.max(1);
-    (clamped <= max_span).then(|| align_up(clamped, SPAN_ALIGNMENT))
+    checked_align_up(nbytes.max(1), SPAN_ALIGNMENT)
+        .filter(|&aligned| aligned <= isize::MAX as usize)
 }
 
 /// Discover default `(max_pinned_bytes, max_pageable_bytes)` budgets for this host.
 ///
-/// - Linux: 80% pinned / 0% pageable of available memory (bounded by cgroup limit).
+/// - Linux: 80% pinned / 0% pageable of total physical/cgroup memory.
 /// - Windows: 45% pinned / 30% pageable of physical RAM (leaving WDDM commit headroom).
 #[must_use]
 pub fn resolve_default_ram_budgets() -> (usize, usize) {
-    let page = get_os_page_bytes().max(4096);
-    let total = available_host_ram_bytes().unwrap_or(0);
+    let (page, _) = resolve_os_page_limit();
+    let total = total_host_ram_bytes().unwrap_or(0);
     #[cfg(windows)]
     let (pin_pct, page_pct) = (45usize, 30usize);
     #[cfg(not(windows))]
@@ -73,7 +91,7 @@ pub fn resolve_default_ram_budgets() -> (usize, usize) {
 }
 
 #[cfg(target_os = "linux")]
-fn available_host_ram_bytes() -> Option<usize> {
+pub(crate) fn total_host_ram_bytes() -> Option<usize> {
     let mut mem_total = None;
     if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
         for line in text.lines() {
@@ -133,7 +151,7 @@ fn linux_cgroup_memory_limit() -> Option<u64> {
 }
 
 #[cfg(windows)]
-fn available_host_ram_bytes() -> Option<usize> {
+pub(crate) fn total_host_ram_bytes() -> Option<usize> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: `MEMORYSTATUSEX` is a plain Win32 POD struct filled by `GlobalMemoryStatusEx`.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -147,7 +165,7 @@ fn available_host_ram_bytes() -> Option<usize> {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn available_host_ram_bytes() -> Option<usize> {
+pub(crate) fn total_host_ram_bytes() -> Option<usize> {
     // SAFETY: `sysconf` queries read-only OS constants and takes no pointers.
     let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
     // SAFETY: `sysconf` queries read-only OS constants and takes no pointers.
@@ -164,14 +182,14 @@ fn available_host_ram_bytes() -> Option<usize> {
 const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) fn resolve_aligned_size(size_bytes: usize) -> Result<(usize, usize)> {
-    let page = get_os_page_bytes().max(4096);
-    let max_size_bytes = (isize::MAX as usize) - (page - 1);
+    let (page, max_size_bytes) = resolve_os_page_limit();
     if size_bytes == 0 || size_bytes > max_size_bytes {
         return Err(LoaderError::InvalidArgument(format!(
             "AlignedRegion size {size_bytes} must be in 1..={max_size_bytes}"
         )));
     }
-    Ok((align_up(size_bytes, page), page))
+    let aligned = checked_align_up(size_bytes, page).expect("size_bytes <= max_size_bytes");
+    Ok((aligned, page))
 }
 
 /// Page-aligned OS host memory region (`mmap` on Unix, `VirtualAlloc` on Windows).
@@ -363,10 +381,32 @@ mod tests {
     #[cfg_attr(miri, ignore = "reads /proc and cgroup memory limits")]
     #[test]
     fn default_budgets_are_page_aligned() {
-        let page = get_os_page_bytes();
+        let (page, max_size_bytes) = resolve_os_page_limit();
+        assert!(page >= SPAN_ALIGNMENT && page.is_power_of_two());
+        assert_eq!(checked_align_up(max_size_bytes, page), Some(max_size_bytes));
+        assert!(total_host_ram_bytes().unwrap_or(0) > 0);
         let (pinned, pageable) = resolve_default_ram_budgets();
         assert_eq!(pinned % page, 0);
         assert_eq!(pageable % page, 0);
+    }
+
+    #[test]
+    fn checked_align_helpers_handle_boundaries_and_overflow() {
+        assert_eq!(checked_align_up(0, 64), Some(0));
+        assert_eq!(checked_align_up(1, 64), Some(64));
+        assert_eq!(checked_align_up(64, 64), Some(64));
+        assert_eq!(checked_align_up(65, 64), Some(128));
+        assert_eq!(checked_align_up(usize::MAX, 64), None);
+        assert_eq!(checked_align_up(usize::MAX - 62, 64), None);
+        assert_eq!(checked_align_up(usize::MAX - 63, 64), Some(usize::MAX - 63));
+
+        assert_eq!(checked_align_span(0), Some(SPAN_ALIGNMENT));
+        assert_eq!(checked_align_span(1), Some(SPAN_ALIGNMENT));
+        assert_eq!(
+            checked_align_span(SPAN_ALIGNMENT + 1),
+            Some(2 * SPAN_ALIGNMENT)
+        );
+        assert_eq!(checked_align_span(isize::MAX as usize), None);
     }
 
     #[test]

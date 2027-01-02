@@ -113,21 +113,21 @@ fn materialize_single_layout(file_buf: &[u8], layout: &SliceLayout, nbytes: usiz
         }
         SliceLayout::Strided2D {
             offset,
-            chunk_bytes,
+            run_bytes,
             stride_bytes,
-            num_chunks,
+            num_runs,
         } => {
-            assert!(*num_chunks > 1, "Strided2D must not hold <=1 chunks");
-            assert!(*chunk_bytes > 0, "Strided2D must not hold 0-byte chunks");
+            assert!(*num_runs > 1, "Strided2D must not hold <=1 runs");
+            assert!(*run_bytes > 0, "Strided2D must not hold 0-byte runs");
             assert_ne!(
-                *stride_bytes, *chunk_bytes as u64,
+                *stride_bytes, *run_bytes as u64,
                 "unit-stride Strided2D must collapse to Contiguous"
             );
-            assert_eq!(chunk_bytes * num_chunks, nbytes);
+            assert_eq!(run_bytes * num_runs, nbytes);
             let mut out = Vec::with_capacity(nbytes);
-            for i in 0..*num_chunks {
+            for i in 0..*num_runs {
                 let off = (*offset + (i as u64) * (*stride_bytes)) as usize;
-                out.extend_from_slice(&file_buf[off..off + chunk_bytes]);
+                out.extend_from_slice(&file_buf[off..off + run_bytes]);
             }
             out
         }
@@ -476,6 +476,7 @@ fn assert_host_stats_invariants(store: &HostStore) -> Result<(), TestCaseError> 
     let st = store.stats();
     prop_assert!(st.pinned_used_bytes <= st.pinned_reserved_bytes);
     prop_assert!(st.pageable_used_bytes <= st.pageable_reserved_bytes);
+    prop_assert!(st.pageable_used_bytes <= st.max_pageable_bytes);
     if st.num_pinned_entries == 0 {
         prop_assert_eq!(st.pinned_used_bytes, 0);
     }

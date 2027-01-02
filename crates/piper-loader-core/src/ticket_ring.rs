@@ -41,60 +41,16 @@ struct RingEntry {
     event: Option<Arc<ManagedEvent>>,
     stream: StreamHandle,
     ticket: u64,
-    completed: bool,
 }
 
 struct RingInner {
     entries: Vec<RingEntry>,
     next_ticket: u64,
-    completed_ticket: u64,
 }
 
 impl RingInner {
     fn slot_index(&self, ticket: u64) -> usize {
         (ticket as usize) % self.entries.len()
-    }
-
-    fn lookup_pending(&self, ticket: u64) -> Option<Arc<ManagedEvent>> {
-        if ticket == 0 || ticket <= self.completed_ticket {
-            return None;
-        }
-        let entry = &self.entries[self.slot_index(ticket)];
-        if entry.ticket != ticket || entry.completed {
-            return None;
-        }
-        entry.event.as_ref().map(Arc::clone)
-    }
-
-    fn mark_completed(&mut self, ticket: u64, slot_completed: &[AtomicU64]) {
-        let index = self.slot_index(ticket);
-        if self.entries[index].ticket == ticket {
-            let stream = self.entries[index].stream;
-            // CUDA/HIP streams are strictly FIFO: once `ticket` completes on `stream`,
-            // every earlier pending ticket stamped on the same `stream` is also complete.
-            for (i, entry) in self.entries.iter_mut().enumerate() {
-                if entry.ticket > 0 && entry.ticket <= ticket && entry.stream == stream {
-                    entry.completed = true;
-                    slot_completed[i].fetch_max(entry.ticket, Ordering::Release);
-                }
-            }
-        }
-        self.advance_completed_watermark();
-    }
-
-    /// Advance `completed_ticket` contiguously without skipping older incomplete
-    /// tickets on other streams.
-    fn advance_completed_watermark(&mut self) {
-        let capacity = self.entries.len();
-        let latest = self.next_ticket - 1;
-        while self.completed_ticket < latest {
-            let candidate = self.completed_ticket + 1;
-            let entry = &self.entries[(candidate as usize) % capacity];
-            if entry.ticket == candidate && !entry.completed {
-                break;
-            }
-            self.completed_ticket = candidate;
-        }
     }
 }
 
@@ -110,10 +66,12 @@ impl RingInner {
 pub(crate) struct TicketRing {
     device_id: i32,
     runtime: Arc<dyn GpuRuntime>,
-    /// Lock-free mirror of `inner.completed_ticket` for fast already-complete checks.
+    /// Single source of truth for the contiguous completed watermark; mutated exclusively under
+    /// `inner.lock()` (`Relaxed` load / `Release` store) and read lock-free with `Acquire`.
     completed_watermark: AtomicU64,
-    /// Per-slot monotonic highest completed ticket, enabling lock-free completion checks
-    /// even when an unrelated stream holds an older incomplete ticket behind the watermark.
+    /// Single source of truth for per-slot completion; mutated exclusively under `inner.lock()`
+    /// (`Relaxed` load / `Release` store) and read lock-free with `Acquire` even when an
+    /// unrelated stream holds an older incomplete ticket behind `completed_watermark`.
     slot_completed: Vec<AtomicU64>,
     inner: Mutex<RingInner>,
 }
@@ -139,7 +97,6 @@ impl TicketRing {
                 event: None,
                 stream: StreamHandle(0),
                 ticket: 0,
-                completed: true,
             })
             .collect();
         let slot_completed = (0..capacity).map(|_| AtomicU64::new(0)).collect();
@@ -151,7 +108,6 @@ impl TicketRing {
             inner: Mutex::new(RingInner {
                 entries,
                 next_ticket: 1,
-                completed_ticket: 0,
             }),
         })
     }
@@ -166,9 +122,60 @@ impl TicketRing {
         &self.runtime
     }
 
-    fn publish_watermark(&self, completed: u64) {
-        self.completed_watermark
-            .fetch_max(completed, Ordering::Release);
+    fn is_slot_complete_locked(&self, index: usize, ticket: u64) -> bool {
+        self.slot_completed[index].load(Ordering::Relaxed) >= ticket
+    }
+
+    fn lookup_pending_locked(&self, guard: &RingInner, ticket: u64) -> Option<Arc<ManagedEvent>> {
+        if ticket == 0 || ticket <= self.completed_watermark.load(Ordering::Relaxed) {
+            return None;
+        }
+        let index = guard.slot_index(ticket);
+        let entry = &guard.entries[index];
+        if entry.ticket != ticket || self.is_slot_complete_locked(index, ticket) {
+            return None;
+        }
+        entry.event.as_ref().map(Arc::clone)
+    }
+
+    fn mark_completed_locked(&self, guard: &mut RingInner, ticket: u64) {
+        let index = guard.slot_index(ticket);
+        if guard.entries[index].ticket == ticket {
+            let stream = guard.entries[index].stream;
+            // CUDA/HIP streams are strictly FIFO: once `ticket` completes on `stream`,
+            // every earlier pending ticket stamped on the same `stream` is also complete.
+            for (i, entry) in guard.entries.iter().enumerate() {
+                if entry.ticket > 0
+                    && entry.ticket <= ticket
+                    && entry.stream == stream
+                    && self.slot_completed[i].load(Ordering::Relaxed) < entry.ticket
+                {
+                    self.slot_completed[i].store(entry.ticket, Ordering::Release);
+                }
+            }
+        }
+        self.advance_completed_watermark_locked(guard);
+    }
+
+    /// Advance `completed_watermark` contiguously without skipping older incomplete
+    /// tickets on other streams.
+    fn advance_completed_watermark_locked(&self, guard: &mut RingInner) {
+        let capacity = guard.entries.len();
+        let latest = guard.next_ticket - 1;
+        let initial = self.completed_watermark.load(Ordering::Relaxed);
+        let mut watermark = initial;
+        while watermark < latest {
+            let candidate = watermark + 1;
+            let index = (candidate as usize) % capacity;
+            let entry = &guard.entries[index];
+            if entry.ticket == candidate && !self.is_slot_complete_locked(index, candidate) {
+                break;
+            }
+            watermark = candidate;
+        }
+        if watermark > initial {
+            self.completed_watermark.store(watermark, Ordering::Release);
+        }
     }
 
     /// Lock-free, GPU-API-free check returning the highest ticket already known complete
@@ -199,20 +206,18 @@ impl TicketRing {
             // `is_complete()` under `HostStore::cache.lock()`, and concurrent host
             // staging workers also acquire `HostStore::cache.lock()`.
             let previous_ticket = guard.entries[index].ticket;
-            if previous_ticket > guard.completed_ticket
-                && !guard.entries[index].completed
+            if previous_ticket > self.completed_watermark.load(Ordering::Relaxed)
+                && !self.is_slot_complete_locked(index, previous_ticket)
                 && let Some(event) = guard.entries[index].event.clone()
             {
                 if self.runtime.is_event_complete(event.handle)? {
-                    guard.mark_completed(previous_ticket, &self.slot_completed);
-                    self.publish_watermark(guard.completed_ticket);
+                    self.mark_completed_locked(&mut guard, previous_ticket);
                     break guard;
                 }
                 drop(guard);
                 self.runtime.synchronize_event(event.handle)?;
                 let mut guard = self.inner.lock();
-                guard.mark_completed(previous_ticket, &self.slot_completed);
-                self.publish_watermark(guard.completed_ticket);
+                self.mark_completed_locked(&mut guard, previous_ticket);
                 continue;
             }
             break guard;
@@ -234,7 +239,6 @@ impl TicketRing {
         self.runtime.record_event(event.handle, stream)?;
         guard.entries[index].stream = stream;
         guard.entries[index].ticket = ticket;
-        guard.entries[index].completed = false;
         guard.next_ticket = ticket + 1;
         Ok(ticket)
     }
@@ -246,7 +250,7 @@ impl TicketRing {
         }
         let event = {
             let guard = self.inner.lock();
-            match guard.lookup_pending(ticket) {
+            match self.lookup_pending_locked(&guard, ticket) {
                 Some(event) => event,
                 None => return Ok(()),
             }
@@ -256,8 +260,7 @@ impl TicketRing {
             self.runtime.synchronize_event(event.handle)?;
         }
         let mut guard = self.inner.lock();
-        guard.mark_completed(ticket, &self.slot_completed);
-        self.publish_watermark(guard.completed_ticket);
+        self.mark_completed_locked(&mut guard, ticket);
         Ok(())
     }
 
@@ -267,13 +270,12 @@ impl TicketRing {
             return Ok(true);
         }
         let mut guard = self.inner.lock();
-        let Some(event) = guard.lookup_pending(ticket) else {
+        let Some(event) = self.lookup_pending_locked(&guard, ticket) else {
             return Ok(true);
         };
         let _device = DeviceGuard::enter(self.runtime.as_ref(), self.device_id)?;
         if self.runtime.is_event_complete(event.handle)? {
-            guard.mark_completed(ticket, &self.slot_completed);
-            self.publish_watermark(guard.completed_ticket);
+            self.mark_completed_locked(&mut guard, ticket);
             Ok(true)
         } else {
             Ok(false)

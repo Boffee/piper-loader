@@ -2,15 +2,16 @@
 //! `MailboxStager` and `HostStateMap`:
 //!
 //! - **Layer 1 (`entry`, `ram_cache::chunk_arena`, `transfer_guard`, `DirectFileReader`):** Entry
-//!   descriptors & validators, page-aligned pinned/pageable chunk allocator (private to
-//!   `ram_cache`), H2D lease/sync guards, and direct scatter file reader.
+//!   descriptors & normalized field backings, GPU-pinned chunk allocator (private to `ram_cache`),
+//!   H2D lease/sync guards, and direct scatter file reader.
 //! - **Layer 2 (`ram_cache`):** Pure discardable read-only pinned/pageable RAM cache state machine
-//!   (3-bit decaying frequency scoreboard on `RegisteredEntry` + O(1) LRU tiers + `EntryReadLease`
-//!   refcounting) with zero H2D DMA or file I/O under its mutex.
-//! - **Layer 3 (`cpu_read`, `gpu_transfer`, `mailbox_stager`, `state_map`):** Compile-time
-//!   GPU-API-free CPU ranged reader (`read_ranges_gpu_api_free`), main-thread pinned batch
-//!   H2D and cold staging (`gpu_transfer`), bidirectional `HostMailbox` background worker
-//!   (`MailboxStager`), and standalone slab-pooled state store (`HostStateMap`).
+//!   (unified `entries` table, 3-bit decaying frequency scoreboard, O(1) LRU + separate rolling
+//!   prefetch accounting, `EntryReadLease`, `UnpublishedSpanGuard`) with zero H2D DMA or file I/O
+//!   under its mutex.
+//! - **Layer 3 (`cpu_read`, `gpu_transfer`, `prefetcher`, `mailbox_stager`, `state_map`):**
+//!   Compile-time GPU-API-free CPU ranged reader, direct unpublished-span GPU batch transfer,
+//!   single-mutex background prefetcher, bidirectional `HostMailbox` worker, and standalone
+//!   slab-pooled state store.
 //! - **Layer 4 (Public API below):** Entry lifecycle, budget/chunk control, ticket rings,
 //!   and CPU/GPU transfer orchestration composing Layers 1–3.
 
@@ -24,12 +25,10 @@ mod state_map;
 mod transfer_guard;
 
 pub use self::entry::{
-    DEFAULT_CHUNK_BYTES, EntryBacking, EntryId, HostStoreConfig, HostStoreStats, PackedField,
-    PackedFieldSource,
+    DEFAULT_CHUNK_BYTES, EntryBacking, EntryId, EntrySpan, HostStoreConfig, HostStoreStats,
+    PackedField, PackedFieldSource,
 };
-pub use self::mailbox_stager::{
-    MailboxConfig, MailboxStager, MailboxTargetSpec, WeightSlabSpec, WeightSpan,
-};
+pub use self::mailbox_stager::{MailboxConfig, MailboxStager, MailboxTargetSpec, WeightSlabSpec};
 pub use self::state_map::HostStateMap;
 
 #[cfg(test)]
@@ -38,27 +37,30 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
-use self::cpu_read::{CpuReadMode, read_backing_range_with, read_ranges_gpu_api_free};
-use self::entry::{CpuReadRange, RegisteredEntry};
+use self::cpu_read::{
+    read_backing_range_with, read_ranges_gpu_api_free, read_region_raw_gpu_api_free,
+};
+use self::entry::{FileTensorKey, RegisteredEntry};
 #[cfg(test)]
 use self::gpu_transfer::MAX_PINNED_DMA_BATCH;
 use self::prefetcher::Prefetcher;
-use self::ram_cache::{CacheStep, RamCache, UnregisterStep};
+use self::ram_cache::{CacheStep, RamCache};
 #[cfg(test)]
 use self::ram_cache::{EntryReadLease, ReadOrBacking};
 use crate::direct_io::DirectFileReader;
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::GpuRuntime;
 use crate::host_memory::{SPAN_ALIGNMENT, checked_align_span};
+use crate::safetensors::FileTensor;
 use crate::ticket_ring::{DEFAULT_RING_CAPACITY, TicketRing};
 
 /// Unified 3-tier Host Store for read-only weights shared across models and 1–4 local GPUs.
 ///
 /// - **Pinned RAM:** Portable pre-pinned chunks (mapped for zero-copy GPU reads
 ///   on CUDA & ROCm/HIP) gated by decaying 3-bit frequency + LRU.
-/// - **Pageable RAM:** OS-managed pageable overflow chunks for discardable weights.
+/// - **Pageable RAM:** Byte-budgeted per-entry OS page-aligned buffers for discardable weights.
 pub struct HostStore {
     runtime: Arc<dyn GpuRuntime>,
     // Declared before `cache`/`reader` so `Prefetcher::drop` stops and joins the background
@@ -66,6 +68,7 @@ pub struct HostStore {
     prefetcher: Prefetcher,
     reader: Arc<DirectFileReader>,
     cache: Arc<Mutex<RamCache>>,
+    unregister_condvar: Arc<Condvar>,
     ticket_rings: Mutex<HashMap<i32, Arc<TicketRing>>>,
 }
 
@@ -76,13 +79,19 @@ impl HostStore {
                 LoaderError::InvalidArgument("chunk_bytes exceeds maximum aligned span size".into())
             })?;
         let reader = Arc::new(DirectFileReader::new(config.direct_io));
-        let cache = Arc::new(Mutex::new(RamCache::new(&config, aligned_chunk_bytes)));
+        let unregister_condvar = Arc::new(Condvar::new());
+        let cache = Arc::new(Mutex::new(RamCache::new(
+            &config,
+            aligned_chunk_bytes,
+            Arc::clone(&unregister_condvar),
+        )));
         let prefetcher = Prefetcher::new(Arc::clone(&cache), Arc::clone(&reader));
         Ok(Self {
             runtime,
             prefetcher,
             reader,
             cache,
+            unregister_condvar,
             ticket_rings: Mutex::new(HashMap::new()),
         })
     }
@@ -96,7 +105,7 @@ impl HostStore {
         &self.cache
     }
 
-    fn resolve_device_id(&self, device_id: Option<i32>) -> Result<i32> {
+    pub fn resolve_device_id(&self, device_id: Option<i32>) -> Result<i32> {
         match device_id {
             Some(device) if device < 0 => Err(LoaderError::InvalidArgument(format!(
                 "device_id must be >= 0, got {device}"
@@ -108,7 +117,6 @@ impl HostStore {
 
     /// Return (lazily creating and caching) this store's per-device `TicketRing`.
     ///
-    /// When `device_id` is `None`, resolves to `runtime.get_device()`.
     /// Rings live for the lifetime of `HostStore` (never dropped by `clear_idle`)
     /// so ticket numbers stay strictly monotonic per device.
     fn get_ticket_ring(&self, device_id: Option<i32>) -> Result<Arc<TicketRing>> {
@@ -166,29 +174,41 @@ impl HostStore {
 
     /// Validate and register a read-only weight or packed record and return its opaque `EntryId`.
     pub fn register_entry(&self, backing: EntryBacking) -> Result<EntryId> {
-        let registered = RegisteredEntry::validate(backing)?;
+        let registered = RegisteredEntry::from_backing(backing)?;
         Ok(self.cache.lock().register(registered))
     }
 
-    /// Unregister an entry and release its cached span once all in-flight DMA
-    /// leases and readers complete.
+    /// Validate and register a single- or multi-segment [`FileTensor`] directly.
+    ///
+    /// When `deduplicate` is `true`, identical OS-identity `(fingerprint, layout, nbytes)`
+    /// registrations atomically return the existing live `EntryId` under `cache.lock()`.
+    pub fn register_file_tensor(&self, tensor: &FileTensor, deduplicate: bool) -> Result<EntryId> {
+        let registered = RegisteredEntry::from_file_tensor(tensor)?;
+        let dedup_key = deduplicate.then(|| FileTensorKey::from_tensor(tensor));
+        Ok(self
+            .cache
+            .lock()
+            .register_file_tensor(registered, dedup_key))
+    }
+
+    /// Unregister an entry and release its cached span once all active readers and in-flight DMA
+    /// leases complete (blocking cleanly on `unregister_condvar` with zero busy-spin).
     pub fn unregister_entry(&self, id: EntryId) -> Result<()> {
         self.cache.lock().start_unregister(id);
         self.prefetcher.clear_and_wait_entry(id);
         loop {
-            match self.cache.lock().poll_unregister(id)? {
-                UnregisterStep::Removed => return Ok(()),
-                UnregisterStep::Wait {
-                    leases,
-                    has_readers,
-                } => {
-                    for lease in leases {
-                        lease.synchronize_host()?;
-                    }
-                    if has_readers {
-                        std::thread::yield_now();
+            let leases = {
+                let mut guard = self.cache.lock();
+                loop {
+                    match guard.finish_unregister_locked(id)? {
+                        None => return Ok(()),
+                        Some((true, _)) => self.unregister_condvar.wait(&mut guard),
+                        Some((false, leases)) => break leases,
                     }
                 }
+            };
+            for lease in leases {
+                lease.synchronize_host()?;
             }
         }
     }
@@ -215,22 +235,16 @@ impl HostStore {
 
     /// Register an ordered sequence of atomic entry groups (e.g. offloaded blocks or MoE
     /// slices in forward order) for Step-1 strided `Pinned / Pageable / Disk` placement across
-    /// active loaders. When `num_prefetch_groups > 0`, the first `num_prefetch_groups` groups
-    /// receive rolling Disk-prefetch capacity (pinned first, sized from the largest fitting
-    /// prefetch group) without restricting adaptive promotion for trailing non-prefetch groups
-    /// (such as MoE slices).
+    /// active loaders.
     pub fn set_tier_groups(
         &self,
         owner_id: u64,
         groups: Vec<Vec<EntryId>>,
         num_prefetch_groups: usize,
     ) {
-        let retired = {
-            let mut guard = self.cache.lock();
-            guard.set_tier_groups(owner_id, groups, num_prefetch_groups);
-            guard.take_retired_pageable()
-        };
-        drop(retired);
+        self.cache
+            .lock()
+            .set_tier_groups(owner_id, groups, num_prefetch_groups);
     }
 
     /// Remove an owner's active Step-1 tier-group plan, cancel its pending background prefetch,
@@ -349,65 +363,60 @@ impl HostStore {
     }
 
     /// Read multiple `(entry_id, destination_offset)` targets into `destination` in parallel
-    /// via `DirectFileReader::read_scatter_ranges` without admitting copies into RAM.
+    /// via `DirectFileReader::read_scatter_buffers` without admitting copies into RAM.
     pub fn read_cpu_region(
         &self,
         destination: &mut [u8],
         targets: &[(EntryId, usize)],
     ) -> Result<()> {
-        if targets.is_empty() {
-            return Ok(());
+        // SAFETY: `destination` is an exclusively borrowed valid writable byte slice of length
+        // `<= isize::MAX`.
+        unsafe { self.read_cpu_region_raw(destination.as_mut_ptr(), destination.len(), targets) }
+    }
+
+    /// Read multiple `(entry_id, destination_offset)` targets into sub-ranges of a raw writable
+    /// CPU buffer `[destination .. destination + destination_bytes)` without reading, zeroing, or
+    /// forming references to bytes outside each written `[destination_offset .. +entry_bytes)`
+    /// sub-range (safe even when `destination` points to uninitialized memory such as
+    /// `torch.empty` or a live partially populated slab).
+    ///
+    /// # Safety
+    /// If `destination_bytes > 0`, `destination` must be non-null and exclusively writable for
+    /// `destination_bytes <= isize::MAX` bytes for the duration of this call.
+    pub unsafe fn read_cpu_region_raw(
+        &self,
+        destination: *mut u8,
+        destination_bytes: usize,
+        targets: &[(EntryId, usize)],
+    ) -> Result<()> {
+        // SAFETY: Preconditions forwarded directly from caller.
+        unsafe {
+            read_region_raw_gpu_api_free(
+                &self.cache,
+                &self.reader,
+                destination,
+                destination_bytes,
+                targets,
+            )
         }
-        let ranged = {
-            let guard = self.cache.lock();
-            let mut out = Vec::with_capacity(targets.len());
-            for &(id, destination_offset) in targets {
-                let size_bytes = guard.get_entry_bytes(id)?;
-                out.push(CpuReadRange {
-                    id,
-                    source_offset: 0,
-                    destination_offset,
-                    size_bytes,
-                });
-            }
-            out
-        };
-        read_ranges_gpu_api_free(
-            &self.cache,
-            &self.reader,
-            destination,
-            &ranged,
-            CpuReadMode::ReadOnly,
-        )?;
-        Ok(())
     }
 
     /// Read ranged entry slices into `destination` from Pinned RAM, Pageable RAM, or Direct
     /// NVMe without touching [`GpuRuntime`], updating frequency/LRU and admitting
     /// qualifying misses (including segmented head reads) into existing pinned chunks or
     /// pageable RAM.
-    ///
-    /// Safe to invoke inside `MailboxStager` background threads: delegates to a free
-    /// function that takes only `(&Mutex<RamCache>, &DirectFileReader)`, enforcing at
-    /// compile time that zero CUDA/HIP APIs can ever be called.
     pub(in crate::host_store) fn read_cpu_ranges(
         &self,
         destination: &mut [u8],
-        targets: &[CpuReadRange],
+        targets: &[EntrySpan],
     ) -> Result<()> {
-        read_ranges_gpu_api_free(
-            &self.cache,
-            &self.reader,
-            destination,
-            targets,
-            CpuReadMode::WorkerCache,
-        )?;
+        read_ranges_gpu_api_free(&self.cache, &self.reader, destination, targets)?;
         Ok(())
     }
 
     /// Adjust pinned and pageable RAM ceilings, evicting idle entries down to the new budgets.
     pub fn set_budgets(&self, max_pinned_bytes: usize, max_pageable_bytes: usize) -> Result<()> {
-        let _drain_guard = self.prefetcher.start_drain();
+        let _suspend_guard = self.prefetcher.suspend();
         let (result, retired) = {
             let mut guard = self.cache.lock();
             let result = guard.set_budgets(max_pinned_bytes, max_pageable_bytes);
@@ -421,7 +430,7 @@ impl HostStore {
 
     /// Clear all idle cached entries and trim empty chunks.
     pub fn clear_idle(&self) -> Result<()> {
-        let _drain_guard = self.prefetcher.start_drain();
+        let _suspend_guard = self.prefetcher.suspend();
         let (result, retired) = {
             let mut guard = self.cache.lock();
             let result = guard.clear_idle();

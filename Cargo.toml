@@ -35,5 +35,6 @@ name = "_core"
 crate-type = ["cdylib"]
 
 [dependencies]
+parking_lot = "0.13"
 piper-loader-core = { path = "crates/piper-loader-core" }
 pyo3 = { version = "0.30", features = ["extension-module"] }

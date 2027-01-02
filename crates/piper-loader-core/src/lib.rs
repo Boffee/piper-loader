@@ -16,9 +16,9 @@ pub use gpu_ffi::{
 };
 pub use host_memory::resolve_default_ram_budgets;
 pub use host_store::{
-    DEFAULT_CHUNK_BYTES, EntryBacking, EntryId, HostStateMap, HostStore, HostStoreConfig,
-    HostStoreStats, MailboxConfig, MailboxStager, MailboxTargetSpec, PackedField,
-    PackedFieldSource, WeightSlabSpec, WeightSpan,
+    DEFAULT_CHUNK_BYTES, EntryBacking, EntryId, EntrySpan, HostStateMap, HostStore,
+    HostStoreConfig, HostStoreStats, MailboxConfig, MailboxStager, MailboxTargetSpec, PackedField,
+    PackedFieldSource, WeightSlabSpec,
 };
 pub use row_cache::RowCacheStats;
 pub use row_store::{RowStore, RowStoreConfig, RowStoreStats};

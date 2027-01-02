@@ -12,15 +12,34 @@ from __future__ import annotations
 
 import argparse
 import ast
-import re
 import sys
 import tomllib
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path, PurePath
+from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MANIFEST = REPO_ROOT / "architecture.toml"
+_REPO_ROOT_STR = str(Path(__file__).resolve().parents[1])
+if __package__ in {None, ""} and _REPO_ROOT_STR not in sys.path:
+    sys.path.insert(0, _REPO_ROOT_STR)
+
+from tools._scan import (  # noqa: E402
+    DEFAULT_MANIFEST,
+    REPO_ROOT,
+    SourceLayout,
+    discover_source_files,
+    find_token,
+    map_files_to_components,
+    norm_rel_path,
+    parse_component_paths,
+    rust_module_path,
+    skip_group,
+    skip_rust_qualifiers,
+    strip_cfg_test_tokens,
+    tokenize_rust,
+)
+
+ADVISORY_FILE_LOC_HOTSPOT = 800
 
 _BUILTIN_EXCEPTION_BASES = frozenset(
     {"BaseException", "Exception", "KeyError", "LookupError", "RuntimeError", "ValueError"}
@@ -40,15 +59,6 @@ _DATACLASS_DECORATOR_IDS = frozenset({"dataclasses:dataclass"})
 _PROTOCOL_IDS = frozenset({"typing:Protocol", "typing_extensions:Protocol"})
 _SEAM_BASE_IDS = _PROTOCOL_IDS | frozenset({"abc:ABC"})
 _SEAM_METACLASS_IDS = frozenset({"abc:ABCMeta"})
-_RUST_CHAR_LITERAL_RE = re.compile(r"b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'")
-_RUST_CFG_TEST_RE = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
-_RUST_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_RUST_INLINE_MOD_RE = re.compile(r"mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
-_RUST_CRATE_OR_SUPER_RE = re.compile(r"(crate|super)\s*::")
-_RUST_ROOT_USE_RE = re.compile(
-    r"\b(?:pub(?:\([^)]*\))?\s+)?use\s+(?:(?:crate|self)\s*::\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*::"
-)
-_RUST_SEMI_ITEM_RE = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?(?:use|static|type|const(?!\s+(?:unsafe\s+)?fn\b))\b")
 
 _SCHEMA_KEYS = {
     "root": frozenset(
@@ -80,10 +90,6 @@ _SCHEMA_KEYS = {
     "component": frozenset({"path", "paths", "layer", "tier", "owns", "deps"}),
     "debt": frozenset({"file_loc", "passthrough_callables"}),
 }
-
-
-def _norm(path_str: str) -> str:
-    return path_str.strip("/")
 
 
 def _check_keys(section: str, data: dict[str, object], schema: str) -> None:
@@ -155,6 +161,15 @@ class Manifest:
     def layer_rank(self) -> dict[str, int]:
         return {layer: idx for idx, layer in enumerate(self.layers)}
 
+    @property
+    def source_layout(self) -> SourceLayout:
+        return SourceLayout(
+            python_root=self.python_root,
+            rust_core_root=self.rust_core_root,
+            rust_ffi_root=self.rust_ffi_root,
+            component_paths={name: comp.paths for name, comp in self.components.items()},
+        )
+
 
 @dataclass(frozen=True)
 class ClassInfo:
@@ -194,15 +209,7 @@ def _parse_component(name: str, cfg_obj: object) -> Component:
     section = f"components.{name}"
     cfg = _as_table(section, cfg_obj)
     _check_keys(section, cfg, "component")
-    has_path, has_paths = "path" in cfg, "paths" in cfg
-    if has_path == has_paths:
-        raise ValueError(f"architecture.toml [{section}]: set exactly one of 'path' or 'paths'")
-    if has_path:
-        paths = (_norm(_as_str(section, "path", cfg["path"])),)
-    else:
-        paths = tuple(_norm(p) for p in _as_str_list(section, "paths", cfg["paths"]))
-        if not paths:
-            raise ValueError(f"architecture.toml [{section}]: 'paths' cannot be empty")
+    paths = parse_component_paths(section, cfg)
     tier = _as_int(section, "tier", cfg.get("tier"))
     if tier not in {1, 2, 3}:
         raise ValueError(f"architecture.toml [{section}]: 'tier' must be 1, 2, or 3")
@@ -237,13 +244,13 @@ def load_manifest(path: Path = DEFAULT_MANIFEST) -> Manifest:
     comps_tbl = _as_table("components", raw.get("components", {}))
     components = {name: _parse_component(name, cfg) for name, cfg in comps_tbl.items()}
     file_loc_raw = _as_table("debt.file_loc", debt_tbl.get("file_loc", {}))
-    debt_file_loc = {_norm(k): _as_int("debt.file_loc", k, v) for k, v in file_loc_raw.items()}
+    debt_file_loc = {norm_rel_path(k): _as_int("debt.file_loc", k, v) for k, v in file_loc_raw.items()}
 
     return Manifest(
-        doc_path=_norm(_as_str("root", "doc_path", raw.get("doc_path"))),
-        python_root=_norm(_as_str("root", "python_root", raw.get("python_root"))),
-        rust_core_root=_norm(_as_str("root", "rust_core_root", raw.get("rust_core_root"))),
-        rust_ffi_root=_norm(_as_str("root", "rust_ffi_root", raw.get("rust_ffi_root"))),
+        doc_path=norm_rel_path(_as_str("root", "doc_path", raw.get("doc_path"))),
+        python_root=norm_rel_path(_as_str("root", "python_root", raw.get("python_root"))),
+        rust_core_root=norm_rel_path(_as_str("root", "rust_core_root", raw.get("rust_core_root"))),
+        rust_ffi_root=norm_rel_path(_as_str("root", "rust_ffi_root", raw.get("rust_ffi_root"))),
         layers=layers,
         max_components=_as_int("metrics", "max_components", metrics_tbl.get("max_components")),
         max_diagram_edges=_as_int("metrics", "max_diagram_edges", metrics_tbl.get("max_diagram_edges")),
@@ -346,334 +353,169 @@ def _transitive_reduction(edges: dict[str, set[str]]) -> dict[str, set[str]]:
     }
 
 
-# --- Rust lexical stripping & dependency extraction ---------------------------
+# --- Rust token-stream dependency extraction ----------------------------------
 
 
-def _skip_rust_block_comment(src: str, start: int) -> tuple[int, str]:
-    depth = 1
-    i = start + 2
-    n = len(src)
-    newlines = 0
-    while i < n and depth > 0:
-        if src[i : i + 2] == "/*":
-            depth += 1
-            i += 2
-        elif src[i : i + 2] == "*/":
-            depth -= 1
-            i += 2
-        else:
-            if src[i] == "\n":
-                newlines += 1
-            i += 1
-    return i, "\n" * newlines if newlines else " "
-
-
-def _skip_rust_raw_string(src: str, start: int) -> tuple[int, str] | None:
-    if start > 0 and (src[start - 1].isalnum() or src[start - 1] == "_"):
-        return None
-    j = start
-    if src[j] in {"b", "c"}:
-        j += 1
-    if j >= len(src) or src[j] != "r":
-        return None
-    j += 1
-    hashes = 0
-    while j < len(src) and src[j] == "#":
-        hashes += 1
-        j += 1
-    if j >= len(src) or src[j] != '"':
-        return None
-    end_marker = '"' + "#" * hashes
-    end = src.find(end_marker, j + 1)
-    if end == -1:
-        return len(src), " "
-    finish = end + len(end_marker)
-    newlines = src.count("\n", start, finish)
-    return finish, "\n" * newlines if newlines else " "
-
-
-def _skip_rust_string(src: str, start: int) -> tuple[int, str]:
-    i = start + 1
-    n = len(src)
+def _split_top_level_comma_tokens(tokens: Sequence[str]) -> list[Sequence[str]]:
+    parts: list[Sequence[str]] = []
+    i, n = 0, len(tokens)
     while i < n:
-        if src[i] == "\\" and i + 1 < n:
-            i += 2
-        elif src[i] == '"':
-            i += 1
-            break
-        else:
-            i += 1
-    newlines = src.count("\n", start, i)
-    return i, "\n" * newlines if newlines else " "
-
-
-def _strip_rust_comments_and_strings(src: str) -> str:
-    """Replace Rust comments and string/char literals with whitespace while preserving structure."""
-    out: list[str] = []
-    i = 0
-    n = len(src)
-    while i < n:
-        two = src[i : i + 2]
-        if two == "//":
-            nl = src.find("\n", i + 2)
-            i = n if nl == -1 else nl
-        elif two == "/*":
-            i, repl = _skip_rust_block_comment(src, i)
-            out.append(repl)
-        elif src[i] in {"r", "b", "c"} and (raw := _skip_rust_raw_string(src, i)) is not None:
-            i, repl = raw
-            out.append(repl)
-        elif src[i] == '"':
-            i, repl = _skip_rust_string(src, i)
-            out.append(repl)
-        elif src[i] in {"'", "b"} and (cm := _RUST_CHAR_LITERAL_RE.match(src, i)) is not None:
-            out.append(" ")
-            i = cm.end()
-        else:
-            out.append(src[i])
-            i += 1
-    return "".join(out)
-
-
-def _skip_balanced(code: str, start: int, open_ch: str, close_ch: str) -> int:
-    depth = 1
-    i = start + 1
-    n = len(code)
-    while i < n and depth > 0:
-        if code[i] == open_ch:
-            depth += 1
-        elif code[i] == close_ch:
-            depth -= 1
-        i += 1
-    return i
-
-
-def _skip_rust_item(code: str, start: int) -> int:
-    i = start
-    n = len(code)
-    while i < n:
-        while i < n and code[i].isspace():
-            i += 1
-        if code[i : i + 2] == "#[":
-            i = _skip_balanced(code, i + 1, "[", "]")
-        else:
-            break
-    ends_with_semi = _RUST_SEMI_ITEM_RE.match(code, i) is not None
-    bracket_depth = 0
-    while i < n:
-        ch = code[i]
-        if ch in {"(", "["}:
-            bracket_depth += 1
-        elif ch in {")", "]"} and bracket_depth > 0:
-            bracket_depth -= 1
-        elif bracket_depth == 0 and ch == ";":
-            return i + 1
-        elif bracket_depth == 0 and ch == "{":
-            i = _skip_balanced(code, i, "{", "}")
-            if not ends_with_semi:
-                return i
-            continue
-        i += 1
-    return n
-
-
-def _strip_rust_cfg_test(code: str) -> str:
-    """Remove items annotated with ``#[cfg(test)]`` (inline blocks or `;`-terminated decls)."""
-    out: list[str] = []
-    pos = 0
-    for match in _RUST_CFG_TEST_RE.finditer(code):
-        if match.start() < pos:
-            continue
-        out.append(code[pos : match.start()])
-        pos = _skip_rust_item(code, match.end())
-    out.append(code[pos:])
-    return "".join(out)
-
-
-def _split_top_level_commas(text: str) -> list[str]:
-    parts: list[str] = []
-    depth = 0
-    start = 0
-    for idx, ch in enumerate(text):
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-        elif ch == "," and depth == 0:
-            parts.append(text[start:idx])
-            start = idx + 1
-    parts.append(text[start:])
+        end = find_token(tokens, i, frozenset({","}), angles=False)
+        if chunk := tokens[i:end]:
+            parts.append(chunk)
+        i = end + 1
     return parts
 
 
-def _rust_module_path(rel_to_rust_root: PurePath) -> tuple[str, ...]:
-    """Return crate-relative module segments for a `.rs` file (`lib.rs`/`mod.rs` map to parent)."""
-    parts = list(rel_to_rust_root.parts)
-    if parts[-1] == "mod.rs" or parts == ["lib.rs"]:
-        parts.pop()
-    else:
-        parts[-1] = parts[-1].removesuffix(".rs")
-    return tuple(parts)
-
-
-def _expand_rust_path_group(tree: str, base: tuple[str, ...]) -> set[tuple[str, ...]]:
-    out: set[tuple[str, ...]] = set()
-    for raw in _split_top_level_commas(tree):
-        if part := raw.strip():
-            paths, _ = _parse_rust_path_suffix(part, 0, base)
-            out |= paths
-    return out
-
-
-def _parse_rust_path_suffix(code: str, pos: int, base: tuple[str, ...]) -> tuple[set[tuple[str, ...]], int]:
-    """Parse Rust path segments or a `{...}` use-tree immediately following `::`."""
-    n = len(code)
-    i = pos
+def _parse_rust_path_suffix(tokens: Sequence[str], i: int, base: tuple[str, ...]) -> tuple[set[tuple[str, ...]], int]:
+    """Parse Rust path segments or a ``{...}`` use-tree immediately following ``::``."""
+    n = len(tokens)
     cur = base
-    while True:
-        while i < n and code[i].isspace():
-            i += 1
-        if i >= n:
-            return ({cur} if cur else set()), i
-        if code[i] == "{":
-            end = _skip_balanced(code, i, "{", "}")
-            return _expand_rust_path_group(code[i + 1 : end - 1], cur), end
-        if code[i] == "*":
+    while i < n:
+        tok = tokens[i]
+        if tok == "{":
+            end = skip_group(tokens, i)
+            out: set[tuple[str, ...]] = set()
+            for part in _split_top_level_comma_tokens(tokens[i + 1 : end - 1]):
+                paths, _ = _parse_rust_path_suffix(part, 0, cur)
+                out |= paths
+            return out, end
+        if tok == "*":
             return ({cur} if cur else set()), i + 1
-        ident = _RUST_IDENT_RE.match(code, i)
-        if ident is None:
+        if not tok.isidentifier():
             return ({cur} if cur else set()), i
-        seg = ident.group(0)
-        i = ident.end()
-        if seg == "super":
+        i += 1
+        if tok == "super":
             if not cur:
                 return set(), i
             cur = cur[:-1]
-        elif seg != "self":
-            cur = (*cur, seg)
-        j = i
-        while j < n and code[j].isspace():
-            j += 1
-        if code[j : j + 2] == "::":
-            i = j + 2
+        elif tok != "self":
+            cur = (*cur, tok)
+        if i < n and tokens[i] == "::":
+            i += 1
             continue
         return ({cur} if cur else set()), i
+    return ({cur} if cur else set()), i
 
 
-def _is_rust_word_start(code: str, i: int) -> bool:
-    return i == 0 or not (code[i - 1].isalnum() or code[i - 1] in "_#")
-
-
-def _preceded_by_path_sep(code: str, i: int) -> bool:
-    j = i
-    while j > 0 and code[j - 1].isspace():
-        j -= 1
-    return j >= 2 and code[j - 2 : j] == "::"
-
-
-def _extract_rust_crate_paths(code: str, file_mod_path: tuple[str, ...]) -> set[tuple[str, ...]]:
-    """Resolve all `crate::...` and `super::...` references into crate-relative segment tuples."""
+def _extract_rust_crate_paths(tokens: Sequence[str], file_mod_path: tuple[str, ...]) -> set[tuple[str, ...]]:
+    """Resolve all ``crate::...`` and ``super::...`` references into crate-relative segment tuples."""
     out: set[tuple[str, ...]] = set()
     brace_depth = 0
     inline_mods: list[tuple[int, str]] = []
-    i = 0
-    n = len(code)
+    i, n = 0, len(tokens)
     while i < n:
-        ch = code[i]
-        if ch == "{":
+        tok = tokens[i]
+        if tok == "{":
             brace_depth += 1
             i += 1
-        elif ch == "}":
+        elif tok == "}":
             brace_depth = max(0, brace_depth - 1)
             while inline_mods and inline_mods[-1][0] >= brace_depth:
                 inline_mods.pop()
             i += 1
-        elif ch == "m" and _is_rust_word_start(code, i) and (mm := _RUST_INLINE_MOD_RE.match(code, i)) is not None:
-            inline_mods.append((brace_depth, mm.group(1)))
+        elif tok == "mod" and i + 2 < n and tokens[i + 1].isidentifier() and tokens[i + 2] == "{":
+            inline_mods.append((brace_depth, tokens[i + 1]))
             brace_depth += 1
-            i = mm.end()
-        elif (
-            ch in {"c", "s"}
-            and _is_rust_word_start(code, i)
-            and not _preceded_by_path_sep(code, i)
-            and (pm := _RUST_CRATE_OR_SUPER_RE.match(code, i)) is not None
-        ):
-            if pm.group(1) == "crate":
+            i += 3
+        elif tok in {"crate", "super"} and i + 1 < n and tokens[i + 1] == "::" and (i == 0 or tokens[i - 1] != "::"):
+            if tok == "crate":
                 base: tuple[str, ...] = ()
             else:
                 cur_mod = (*file_mod_path, *(name for _, name in inline_mods))
                 if not cur_mod:
-                    i = pm.end()
+                    i += 2
                     continue
                 base = cur_mod[:-1]
-            paths, i = _parse_rust_path_suffix(code, pm.end(), base)
+            paths, i = _parse_rust_path_suffix(tokens, i + 2, base)
             out |= paths
         else:
             i += 1
     return out
 
 
-def _extract_rust_external_paths(code: str, crate_name: str) -> set[tuple[str, ...]]:
-    """Resolve all `<crate_name>::...` path references into segment tuples."""
+def _extract_rust_external_paths(tokens: Sequence[str], crate_name: str) -> set[tuple[str, ...]]:
+    """Resolve all ``<crate_name>::...`` path references into segment tuples."""
     out: set[tuple[str, ...]] = set()
-    pat = re.compile(rf"\b{re.escape(crate_name)}\s*::")
-    i = 0
-    for match in pat.finditer(code):
-        if match.start() < i:
-            continue
-        paths, i = _parse_rust_path_suffix(code, match.end(), ())
-        out |= paths
+    i, n = 0, len(tokens)
+    while i < n:
+        if tokens[i] == crate_name and i + 1 < n and tokens[i + 1] == "::" and (i == 0 or tokens[i - 1] != "::"):
+            paths, i = _parse_rust_path_suffix(tokens, i + 2, ())
+            out |= paths
+        else:
+            i += 1
     return out
 
 
-def _find_rust_stmt_end(code: str, start: int) -> int:
-    i = start
-    n = len(code)
-    while i < n:
-        if code[i] == "{":
-            i = _skip_balanced(code, i, "{", "}")
-        elif code[i] == ";":
-            return i
-        else:
-            i += 1
-    return n
-
-
-def _extract_rust_export_leaf(item: str, parent_seg: str) -> set[str]:
-    text = item.strip()
-    if not text:
+def _extract_rust_export_leaves(tokens: Sequence[str], parent_seg: str) -> set[str]:
+    if not tokens:
         return set()
-    if "{" in text:
-        brace = text.index("{")
-        prefix = text[:brace].rstrip(" :\t\r\n")
-        sub_parent = prefix.rsplit("::", 1)[-1].strip() if prefix else parent_seg
-        end = _skip_balanced(text, brace, "{", "}")
-        out: set[str] = set()
-        for part in _split_top_level_commas(text[brace + 1 : end - 1]):
-            out |= _extract_rust_export_leaf(part, sub_parent)
-        return out
-    alias_parts = re.split(r"\bas\b", text, maxsplit=1)
-    if len(alias_parts) == 2:
-        alias = alias_parts[1].strip()
+    if "{" in tokens:
+        brace = tokens.index("{")
+        end = skip_group(tokens, brace)
+        prefix_idents = [t for t in tokens[:brace] if t.isidentifier()]
+        sub_parent = prefix_idents[-1] if prefix_idents else parent_seg
+        return {
+            sym
+            for part in _split_top_level_comma_tokens(tokens[brace + 1 : end - 1])
+            for sym in _extract_rust_export_leaves(part, sub_parent)
+        }
+    if "as" in tokens:
+        as_idx = tokens.index("as")
+        alias = tokens[as_idx + 1] if as_idx + 1 < len(tokens) else ""
         return {alias} if alias.isidentifier() and alias != "_" else set()
-    leaf = text.rsplit("::", 1)[-1].strip()
+    idents = [t for t in tokens if t.isidentifier()]
+    leaf = idents[-1] if idents else ""
     if leaf == "self":
         return {parent_seg} if parent_seg.isidentifier() else set()
-    return {leaf} if leaf.isidentifier() else set()
+    return {leaf} if leaf else set()
+
+
+def _parse_top_level_rust_use(tokens: Sequence[str], start: int) -> tuple[tuple[str, Sequence[str]] | None, int]:
+    end = find_token(tokens, start, frozenset({";"}), angles=False)
+    body = tokens[start:end]
+    if len(body) >= 2 and body[0] in {"crate", "self"} and body[1] == "::":
+        body = body[2:]
+    item = (body[0], body[2:]) if len(body) >= 3 and body[0].isidentifier() and body[1] == "::" else None
+    return item, end + 1
 
 
 def _parse_rust_crate_exports(crate_lib: Path) -> tuple[set[str], dict[str, str]]:
     """Return ``(declared_mods, {exported_symbol: owning_mod})`` from crate root ``lib.rs``."""
-    code = _strip_rust_cfg_test(_strip_rust_comments_and_strings(crate_lib.read_text(encoding="utf-8")))
-    declared_mods = set(re.findall(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", code))
-    sym_to_mod: dict[str, str] = {}
-    for match in _RUST_ROOT_USE_RE.finditer(code):
-        mod_name = match.group(1)
-        if mod_name not in declared_mods:
-            continue
-        body = code[match.end() : _find_rust_stmt_end(code, match.end())]
-        for sym in _extract_rust_export_leaf(body, mod_name):
-            sym_to_mod[sym] = mod_name
+    tokens = strip_cfg_test_tokens(tokenize_rust(crate_lib.read_text(encoding="utf-8")))
+    declared_mods: set[str] = set()
+    use_items: list[tuple[str, Sequence[str]]] = []
+    brace_depth = 0
+    at_stmt_start = True
+    i, n = 0, len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok in {"#[", "#!["}:
+            i = skip_group(tokens, i)
+        elif tok in {"{", "}", ";"}:
+            brace_depth = brace_depth + 1 if tok == "{" else (max(0, brace_depth - 1) if tok == "}" else brace_depth)
+            at_stmt_start, i = True, i + 1
+        elif brace_depth == 0 and at_stmt_start:
+            j = skip_rust_qualifiers(tokens, i)
+            if j + 2 < n and tokens[j] == "mod" and tokens[j + 1].isidentifier() and tokens[j + 2] == ";":
+                declared_mods.add(tokens[j + 1])
+                at_stmt_start, i = True, j + 3
+            elif j < n and tokens[j] == "use":
+                item, i = _parse_top_level_rust_use(tokens, j + 1)
+                if item is not None:
+                    use_items.append(item)
+                at_stmt_start = True
+            else:
+                at_stmt_start, i = False, i + 1
+        else:
+            at_stmt_start, i = False, i + 1
+
+    sym_to_mod = {
+        sym: mod_name
+        for mod_name, rest in use_items
+        if mod_name in declared_mods
+        for sym in _extract_rust_export_leaves(rest, mod_name)
+    }
     return declared_mods, sym_to_mod
 
 
@@ -1138,29 +980,6 @@ def _is_exempt_passthrough(target: str, exempt_prefixes: frozenset[str]) -> bool
 # --- Unified analysis ---------------------------------------------------------
 
 
-def _is_rust_test_path(rel: PurePath) -> bool:
-    return rel.name == "tests.rs" or "tests" in rel.parts[:-1]
-
-
-def _discover_rust_crate(crate_dir: Path, *, include_lib: bool) -> list[Path]:
-    if not crate_dir.is_dir():
-        return []
-    out: list[Path] = []
-    for p in sorted(crate_dir.rglob("*.rs")):
-        rel = p.relative_to(crate_dir)
-        if (include_lib or rel.as_posix() != "lib.rs") and not _is_rust_test_path(rel):
-            out.append(p)
-    return out
-
-
-def _discover_source_files(manifest: Manifest, repo_root: Path) -> tuple[list[Path], list[Path], list[Path]]:
-    py_dir = repo_root / manifest.python_root
-    py_files = sorted((*py_dir.rglob("*.py"), *py_dir.rglob("*.pyi")))
-    ffi_files = _discover_rust_crate(repo_root / manifest.rust_ffi_root, include_lib=True)
-    core_files = _discover_rust_crate(repo_root / manifest.rust_core_root, include_lib=False)
-    return py_files, ffi_files, core_files
-
-
 def _validate_manifest_structure(manifest: Manifest, repo_root: Path, violations: list[str]) -> dict[str, set[str]]:
     if not (repo_root / manifest.python_root).is_dir():
         violations.append(f"manifest: python_root missing: {manifest.python_root}")
@@ -1201,22 +1020,12 @@ def _map_files_and_check_locs(
     files: list[Path],
     violations: list[str],
 ) -> tuple[dict[str, str], dict[str, int]]:
-    file_to_comp: dict[str, str] = {}
-    file_locs: dict[str, int] = {}
-    for path in files:
-        rel = path.relative_to(repo_root).as_posix()
-        matched = [
-            name
-            for name, comp in manifest.components.items()
-            if any(rel == p or rel.startswith(f"{p}/") for p in comp.paths)
-        ]
-        if not matched:
-            violations.append(f"unregistered source file (add to architecture.toml): {rel}")
-        elif len(matched) > 1:
-            violations.append(f"ambiguous ownership for {rel}: matched {sorted(matched)}")
-        else:
-            file_to_comp[rel] = matched[0]
-        file_locs[rel] = len(path.read_text(encoding="utf-8").splitlines())
+    mapped, ownership_errors = map_files_to_components(files, manifest.source_layout.component_paths, repo_root)
+    violations.extend(ownership_errors)
+    file_to_comp = {rel: comp for _, rel, comp in mapped}
+    file_locs = {
+        path.relative_to(repo_root).as_posix(): len(path.read_text(encoding="utf-8").splitlines()) for path in files
+    }
 
     owned_comps = set(file_to_comp.values())
     for cname in sorted(set(manifest.components) - owned_comps):
@@ -1362,11 +1171,11 @@ def _analyze_rust_files(
             rel = p.relative_to(repo_root).as_posix()
             if (owner := file_to_comp.get(rel)) is None:
                 continue
-            code = _strip_rust_cfg_test(_strip_rust_comments_and_strings(p.read_text(encoding="utf-8")))
-            mod_path = _rust_module_path(p.relative_to(crate_dir))
-            crate_refs = _extract_rust_crate_paths(code, mod_path)
+            tokens = strip_cfg_test_tokens(tokenize_rust(p.read_text(encoding="utf-8")))
+            mod_path = rust_module_path(p.relative_to(crate_dir))
+            crate_refs = _extract_rust_crate_paths(tokens, mod_path)
             comp_mod_refs[owner].append((mod_path, crate_refs))
-            edge_refs = _extract_rust_external_paths(code, "piper_loader_core") if is_ffi else crate_refs
+            edge_refs = _extract_rust_external_paths(tokens, "piper_loader_core") if is_ffi else crate_refs
             for dst in sorted({dst for ref in edge_refs if (dst := rust_root_to_comp.get(ref[0])) is not None}):
                 _record_comp_edge(manifest, comp_edges, owner, dst, rel, violations)
         for cname, mod_refs in sorted(comp_mod_refs.items()):
@@ -1462,7 +1271,7 @@ def analyze_architecture(
     violations: list[str] = []
     declared_edges = _validate_manifest_structure(manifest, repo_root, violations)
 
-    py_files, ffi_files, core_files = _discover_source_files(manifest, repo_root)
+    py_files, ffi_files, core_files = discover_source_files(manifest.source_layout, repo_root)
     file_to_comp, file_locs = _map_files_and_check_locs(
         manifest, repo_root, [*py_files, *ffi_files, *core_files], violations
     )
@@ -1606,6 +1415,10 @@ def format_report(analysis: ArchitectureAnalysis) -> str:
         for dst in dsts:
             fan_in[dst] += 1
 
+    sorted_files = sorted(analysis.file_locs.items(), key=lambda kv: (-kv[1], kv[0]))
+    advisory_hotspots = [(rel, loc) for rel, loc in sorted_files if loc > ADVISORY_FILE_LOC_HOTSPOT]
+    displayed_files = sorted_files[: max(10, len(advisory_hotspots))]
+
     lines = [
         "=== Unified Rust + Python Architecture Scorecard ===",
         f"Components: {len(m.components)} / {m.max_components}  "
@@ -1613,6 +1426,7 @@ def format_report(analysis: ArchitectureAnalysis) -> str:
         f"Longest chain: {chain_depth} / {m.max_import_chain_depth}",
         f"Tracked files: {len(analysis.file_locs)}  "
         f"Files > {m.max_file_loc} LOC: {len(m.debt_file_loc)}  "
+        f"Advisory > {ADVISORY_FILE_LOC_HOTSPOT} LOC: {len(advisory_hotspots)}  "
         f"Seams: {len(m.registered_seams)}  "
         f"Pass-through debt: {len(m.debt_passthrough_callables)}",
         "",
@@ -1622,10 +1436,11 @@ def format_report(analysis: ArchitectureAnalysis) -> str:
     ]
     for comp, count in sorted(fan_in.items(), key=lambda kv: (-kv[1], kv[0]))[:8]:
         lines.append(f"  {count:2d} callers <- {comp}")
-    lines.append("\nLargest production files (context-isolation hotspots):")
-    for rel, loc in sorted(analysis.file_locs.items(), key=lambda kv: (-kv[1], kv[0]))[:10]:
+    lines.append(f"\nLargest production files (advisory hotspot > {ADVISORY_FILE_LOC_HOTSPOT} LOC):")
+    for rel, loc in displayed_files:
         cap = m.debt_file_loc.get(rel, m.max_file_loc)
-        lines.append(f"  {loc:5d} / {cap:4d} LOC  {rel}")
+        flag = f"  [>{ADVISORY_FILE_LOC_HOTSPOT} advisory]" if loc > ADVISORY_FILE_LOC_HOTSPOT else ""
+        lines.append(f"  {loc:5d} / {cap:4d} LOC  {rel}{flag}")
     return "\n".join(lines)
 
 

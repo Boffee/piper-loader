@@ -77,26 +77,19 @@ fn fake_register_mapped_host_and_fallback() {
     let pointer = buffer.as_mut_ptr();
     // SAFETY: `buffer` is a live allocation on this stack frame; unregistered before return.
     unsafe {
-        assert!(
-            fake.register_mapped_host_raw(pointer, 4096)
-                .expect("mapped")
-        );
+        assert!(fake.register_host(pointer, 4096).expect("mapped"));
         assert_eq!(
             fake.get_mapped_device_pointer(pointer, 0)
                 .expect("device_pointer"),
             pointer as usize
         );
-        fake.unregister_host_raw(pointer).expect("unregister");
+        fake.unregister_host(pointer).expect("unregister");
         assert!(fake.get_mapped_device_pointer(pointer, 0).is_err());
 
         fake.set_fail_register_mapped_host(true);
-        assert!(
-            !fake
-                .register_mapped_host_raw(pointer, 4096)
-                .expect("fallback")
-        );
+        assert!(!fake.register_host(pointer, 4096).expect("fallback"));
         assert!(fake.get_mapped_device_pointer(pointer, 0).is_err());
-        fake.unregister_host_raw(pointer).expect("unregister2");
+        fake.unregister_host(pointer).expect("unregister2");
     }
     assert_eq!(fake.stats().registered_regions, 0);
 }
@@ -117,15 +110,15 @@ fn pinned_host_region_hip_allocates_zeroed_coherent_mapped_and_frees_on_device()
         .allocate_pinned_host(8192)
         .expect("allocate hip");
     let page = crate::host_memory::get_os_page_bytes().max(4096);
-    assert_eq!(region.get_pointer() as usize % page, 0);
+    assert_eq!(region.as_pointer() as usize % page, 0);
     assert_eq!(
         region.mapped_device_pointer(),
-        Some(region.get_pointer() as u64)
+        Some(region.as_pointer() as u64)
     );
     assert_eq!(hip.stats().live_mapped_allocations, 1);
     assert_eq!(hip.stats().registered_regions, 0);
     // SAFETY: `region` owns a live `size_bytes()` allocation that must be zero-initialized.
-    let bytes = unsafe { std::slice::from_raw_parts(region.get_pointer(), region.size_bytes()) };
+    let bytes = unsafe { std::slice::from_raw_parts(region.as_pointer(), region.size_bytes()) };
     assert!(bytes.iter().all(|&b| b == 0));
 
     hip.set_device(0).expect("set device 0");
@@ -175,7 +168,7 @@ fn pinned_host_region_hip_fallbacks_and_non_uva_handling() {
             .clone()
             .allocate_pinned_host(4096)
             .expect("fallback align");
-        assert_eq!(region.get_pointer() as usize % page, 0);
+        assert_eq!(region.as_pointer() as usize % page, 0);
         assert_eq!(region.mapped_device_pointer(), None);
         assert_eq!(hip.stats().live_mapped_allocations, 0);
         assert_eq!(hip.stats().mapped_frees, 1);
@@ -205,7 +198,7 @@ fn pinned_host_region_hip_no_double_free_on_free_mapped_failure() {
     hip.set_device(0).expect("set device 0");
     hip.set_mapped_host_fault(MappedHostFault::FailFree);
     assert!(matches!(region.close(), Err(LoaderError::Gpu(_))));
-    assert!(region.get_pointer().is_null());
+    assert!(region.as_pointer().is_null());
     assert_eq!(region.size_bytes(), 0);
     assert_eq!(hip.last_free_mapped_device(), 1);
     assert_eq!(hip.get_device().expect("restored device"), 0);
@@ -238,16 +231,16 @@ fn pinned_host_region_os_registration_errors_and_device_restore() {
         .clone()
         .allocate_pinned_host(8192)
         .expect("allocate on device 1");
-    assert_eq!(region.get_pointer() as usize % 4096, 0);
+    assert_eq!(region.as_pointer() as usize % 4096, 0);
     assert_eq!(
         region.mapped_device_pointer(),
-        Some(region.get_pointer() as u64)
+        Some(region.as_pointer() as u64)
     );
     assert_eq!(gpu.stats().registered_regions, 1);
     // SAFETY: `region` owns a live `size_bytes()` allocation uniquely borrowed here.
     unsafe {
-        std::ptr::write_bytes(region.get_mut_pointer(), 0xAB, region.size_bytes());
-        assert_eq!(*region.get_pointer(), 0xAB);
+        std::ptr::write_bytes(region.as_mut_pointer(), 0xAB, region.size_bytes());
+        assert_eq!(*region.as_pointer(), 0xAB);
     }
 
     gpu.set_device(0).expect("set device 0");
@@ -269,7 +262,7 @@ fn pinned_host_region_retains_mapping_on_unregister_failure() {
     let mut region_fail = gpu.clone().allocate_pinned_host(4096).expect("allocate");
     gpu.set_fail_host_unregister(true);
     assert!(matches!(region_fail.close(), Err(LoaderError::Gpu(_))));
-    assert!(region_fail.get_pointer().is_null());
+    assert!(region_fail.as_pointer().is_null());
     assert_eq!(region_fail.size_bytes(), 0);
     gpu.set_fail_host_unregister(false);
     drop(region_fail);
@@ -315,6 +308,130 @@ fn mapped_host_buffer_concurrent_zero_device_pointer_and_close_is_race_free() {
         }
         assert!(buffer.is_closed());
     }
+    assert_eq!(fake.stats().live_mapped_allocations, 0);
+    assert_eq!(fake.stats().mapped_allocations, fake.stats().mapped_frees);
+}
+
+#[test]
+fn fake_default_stream_zero_is_isolated_per_device() {
+    let fake = FakeGpuRuntime::new();
+    fake.set_auto_ready(false);
+
+    fake.set_device(0).expect("set device 0");
+    let event0 = fake.create_event().expect("create event 0");
+    fake.record_event(event0, StreamHandle(0))
+        .expect("record event 0 on default stream");
+
+    fake.set_device(1).expect("set device 1");
+    let event1 = fake.create_event().expect("create event 1");
+    fake.record_event(event1, StreamHandle(0))
+        .expect("record event 1 on default stream");
+
+    // Synchronizing default stream on device 0 must only complete device 0's work.
+    fake.set_device(0).expect("switch to device 0");
+    assert!(
+        !fake
+            .is_stream_complete(StreamHandle(0))
+            .expect("query dev0")
+    );
+    fake.synchronize_stream(StreamHandle(0))
+        .expect("sync dev0 default stream");
+    assert!(fake.is_event_complete(event0).expect("event0 complete"));
+    assert!(
+        !fake
+            .is_event_complete(event1)
+            .expect("event1 still pending"),
+        "device 0 default stream sync must not complete device 1's default stream event"
+    );
+    assert!(
+        fake.is_stream_complete(StreamHandle(0))
+            .expect("dev0 stream complete"),
+        "device 0 default stream must report complete even while device 1 has pending work"
+    );
+
+    // Device 1's default stream must still be pending until synchronized on device 1.
+    fake.set_device(1).expect("switch to device 1");
+    assert!(
+        !fake
+            .is_stream_complete(StreamHandle(0))
+            .expect("query dev1"),
+        "device 1 default stream must still be pending"
+    );
+    fake.synchronize_stream(StreamHandle(0))
+        .expect("sync dev1 default stream");
+    assert!(fake.is_event_complete(event1).expect("event1 complete"));
+    assert!(fake.is_stream_complete(StreamHandle(0)).expect("dev1 done"));
+
+    fake.destroy_event(event0).expect("destroy event0");
+    fake.destroy_event(event1).expect("destroy event1");
+}
+
+#[test]
+fn mapped_host_buffer_close_and_drop_restore_allocating_device_context() {
+    let fake = Arc::new(FakeGpuRuntime::new());
+    let runtime: Arc<dyn GpuRuntime> = fake.clone();
+
+    fake.set_device(1).expect("set device 1");
+    let buffer_explicit = MappedHostBuffer::allocate(runtime.clone(), 4096).expect("alloc 1");
+    let buffer_drop = MappedHostBuffer::allocate(runtime, 4096).expect("alloc 2");
+
+    // Closing from a different active device must switch to device 1 for free and restore device 0.
+    fake.set_device(0).expect("set device 0");
+    buffer_explicit.close().expect("close explicit");
+    assert_eq!(fake.last_free_mapped_device(), 1);
+    assert_eq!(fake.get_device().expect("device restored"), 0);
+
+    // Dropping on a separate thread (defaulting to device 0) must also free on device 1.
+    let fake_for_thread = Arc::clone(&fake);
+    std::thread::spawn(move || {
+        fake_for_thread.set_device(2).expect("set thread device 2");
+        drop(buffer_drop);
+        assert_eq!(fake_for_thread.get_device().expect("thread restored"), 2);
+    })
+    .join()
+    .expect("join drop thread");
+    assert_eq!(fake.last_free_mapped_device(), 1);
+    assert_eq!(fake.stats().live_mapped_allocations, 0);
+}
+
+#[test]
+fn fake_gpu_capture_epochs_increments_on_false_to_true_transitions_only() {
+    let fake = FakeGpuRuntime::new();
+    assert_eq!(fake.stats().capture_epochs, 0);
+    assert!(!fake.is_stream_capturing(StreamHandle(0)).unwrap());
+
+    // false -> false does not increment.
+    fake.set_capturing(false);
+    assert_eq!(fake.stats().capture_epochs, 0);
+
+    // false -> true increments to 1.
+    fake.set_capturing(true);
+    assert!(fake.is_stream_capturing(StreamHandle(0)).unwrap());
+    assert_eq!(fake.stats().capture_epochs, 1);
+
+    // true -> true is idempotent.
+    fake.set_capturing(true);
+    assert_eq!(fake.stats().capture_epochs, 1);
+
+    // true -> false does not increment.
+    fake.set_capturing(false);
+    assert!(!fake.is_stream_capturing(StreamHandle(0)).unwrap());
+    assert_eq!(fake.stats().capture_epochs, 1);
+
+    // Second capture (false -> true) increments to 2.
+    fake.set_capturing(true);
+    assert_eq!(fake.stats().capture_epochs, 2);
+}
+
+#[test]
+fn mapped_host_buffer_rejects_and_frees_misaligned_allocation() {
+    let fake = Arc::new(FakeGpuRuntime::new());
+    let runtime: Arc<dyn GpuRuntime> = fake.clone();
+    fake.set_mapped_host_fault(MappedHostFault::Misaligned);
+    let Err(err) = MappedHostBuffer::allocate(runtime, 4096) else {
+        panic!("misaligned mapped host buffer must fail");
+    };
+    assert!(matches!(err, LoaderError::Gpu(_)));
     assert_eq!(fake.stats().live_mapped_allocations, 0);
     assert_eq!(fake.stats().mapped_allocations, fake.stats().mapped_frees);
 }

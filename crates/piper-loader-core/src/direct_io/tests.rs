@@ -2,7 +2,6 @@ use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use super::os::{DIRECT_ALIGNMENT, DIRECT_ALIGNMENT_U64};
 use super::plan::{
@@ -52,23 +51,23 @@ fn reads_strided_and_gather_layouts_across_multiple_windows() {
     for enable_direct in [false, true] {
         let reader = DirectFileReader::new(enable_direct);
 
-        // Strided2D starting at unaligned offset 73, 1024 rows, stride 4096, chunk 1537.
-        let num_chunks = 1024usize;
+        // Strided2D starting at unaligned offset 73, 1024 rows, stride 4096, run 1537.
+        let num_runs = 1024usize;
         let stride = 4096u64;
-        let chunk = 1537usize;
+        let run = 1537usize;
         let offset = 73u64;
         let strided = SliceLayout::Strided2D {
             offset,
-            chunk_bytes: chunk,
+            run_bytes: run,
             stride_bytes: stride,
-            num_chunks,
+            num_runs,
         };
-        let mut out = vec![0u8; num_chunks * chunk];
+        let mut out = vec![0u8; num_runs * run];
         reader.read_layout(&fp, &strided, &mut out).unwrap();
         let mut expected = Vec::with_capacity(out.len());
-        for r in 0..num_chunks {
+        for r in 0..num_runs {
             let s = (offset + (r as u64) * stride) as usize;
-            expected.extend_from_slice(&data[s..s + chunk]);
+            expected.extend_from_slice(&data[s..s + run]);
         }
         assert_eq!(out, expected);
 
@@ -102,6 +101,7 @@ fn coalesces_strided_spans_into_bounded_windows() {
             .map(|r| ReadSpan {
                 file_index: 0,
                 offset: 128 + r * 4096,
+                destination_index: 0,
                 destination_offset: (r as usize) * 2048,
                 size_bytes: 2048,
             })
@@ -127,11 +127,7 @@ fn direct_eof_tail_read_does_not_downgrade_direct_handle() {
     let fp = FileFingerprint::from_path(&p).unwrap();
 
     let reader = DirectFileReader::new(true);
-    let initial_direct = reader
-        .get_or_open(&fp)
-        .unwrap()
-        .primary_is_direct
-        .load(Ordering::Acquire);
+    let initial_direct = reader.get_or_open(&fp).unwrap().is_direct();
 
     // Read right up to EOF via read_exact_at and via multi-span windowed read_layout.
     let mut tail = vec![0u8; 500];
@@ -140,9 +136,9 @@ fn direct_eof_tail_read_does_not_downgrade_direct_handle() {
 
     let strided = SliceLayout::Strided2D {
         offset: 8000,
-        chunk_bytes: 100,
+        run_bytes: 100,
         stride_bytes: 200,
-        num_chunks: 5, // ends at 8000 + 4*200 + 100 = 8900 (inside final 4 KiB block)
+        num_runs: 5, // ends at 8000 + 4*200 + 100 = 8900 (inside final 4 KiB block)
     };
     let mut out = vec![0u8; 500];
     reader.read_layout(&fp, &strided, &mut out).unwrap();
@@ -154,9 +150,14 @@ fn direct_eof_tail_read_does_not_downgrade_direct_handle() {
     }
 
     // If the filesystem supports O_DIRECT, handle must STILL be direct (not downgraded!).
-    let after_direct = reader.handles.lock().by_path[&fp.path]
-        .primary_is_direct
-        .load(Ordering::Acquire);
+    let after_direct = reader
+        .handles
+        .lock()
+        .entries
+        .iter()
+        .find(|entry| entry.fingerprint().path == fp.path)
+        .unwrap()
+        .is_direct();
     assert_eq!(after_direct, initial_direct);
 }
 
@@ -173,7 +174,14 @@ fn cached_handle_detects_in_place_file_mutation() {
     let mut buf = vec![0u8; 64];
     reader.read_exact_at(&fp, 0, &mut buf).unwrap();
     assert_eq!(buf, vec![0xAAu8; 64]);
-    assert!(reader.handles.lock().by_path.contains_key(&fp.path));
+    assert!(
+        reader
+            .handles
+            .lock()
+            .entries
+            .iter()
+            .any(|entry| entry.fingerprint().path == fp.path)
+    );
 
     // Mutate in place (change length) while handle is cached; next read must fail closed
     // and evict the stale cached handle.
@@ -183,7 +191,14 @@ fn cached_handle_detects_in_place_file_mutation() {
 
     let err = reader.read_exact_at(&fp, 0, &mut buf).unwrap_err();
     assert!(matches!(err, LoaderError::Checkpoint(_)));
-    assert!(!reader.handles.lock().by_path.contains_key(&fp.path));
+    assert!(
+        !reader
+            .handles
+            .lock()
+            .entries
+            .iter()
+            .any(|entry| entry.fingerprint().path == fp.path)
+    );
 }
 
 #[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
@@ -210,23 +225,23 @@ fn read_scatter_into_parallel_40_shards_layouts_and_oversized() {
         shard_data.push(data);
     }
 
-    for enable_direct in [false, true] {
-        let reader = DirectFileReader::new(enable_direct);
-        let mut reads = Vec::new();
+    for direct_io in [false, true] {
+        let reader = DirectFileReader::new(direct_io);
+        let mut owned_layouts: Vec<(usize, SliceLayout, usize, usize)> = Vec::new();
         let mut expected = Vec::new();
         let mut cursor = 0usize;
 
         // Oversized contiguous read (> 1 MiB) from shard 0.
         let big_off = 137usize;
         let big_len = POOL_SCATTER_OPERATION_BYTES + 4097;
-        reads.push(ScatterRead {
-            fingerprint: Arc::clone(&fps[0]),
-            layout: SliceLayout::Contiguous {
+        owned_layouts.push((
+            0,
+            SliceLayout::Contiguous {
                 offset: big_off as u64,
             },
-            destination_offset: cursor,
-            size_bytes: big_len,
-        });
+            cursor,
+            big_len,
+        ));
         expected.extend_from_slice(&shard_data[0][big_off..big_off + big_len]);
         cursor += big_len;
 
@@ -235,24 +250,24 @@ fn read_scatter_into_parallel_40_shards_layouts_and_oversized() {
         for s in (0..num_shards).rev() {
             // Two adjacent small slices + one duplicate source offset into distinct destinations.
             for &(off, len) in &[(73usize, 311usize), (410, 509), (73, 311)] {
-                reads.push(ScatterRead {
-                    fingerprint: Arc::clone(&fps[s]),
-                    layout: SliceLayout::Contiguous { offset: off as u64 },
-                    destination_offset: cursor,
-                    size_bytes: len,
-                });
+                owned_layouts.push((
+                    s,
+                    SliceLayout::Contiguous { offset: off as u64 },
+                    cursor,
+                    len,
+                ));
                 expected.extend_from_slice(&shard_data[s][off..off + len]);
                 cursor += len;
             }
             // Strided2D slice.
             let st_off = 1024usize;
             let (chunk, stride, rows) = (120usize, 256usize, 8usize);
-            reads.push(ScatterRead {
-                fingerprint: Arc::clone(&fps[s]),
-                layout: SliceLayout::build_strided_2d(st_off as u64, chunk, stride as u64, rows),
-                destination_offset: cursor,
-                size_bytes: chunk * rows,
-            });
+            owned_layouts.push((
+                s,
+                SliceLayout::build_strided_2d(st_off as u64, chunk, stride as u64, rows),
+                cursor,
+                chunk * rows,
+            ));
             for r in 0..rows {
                 let o = st_off + r * stride;
                 expected.extend_from_slice(&shard_data[s][o..o + chunk]);
@@ -261,22 +276,29 @@ fn read_scatter_into_parallel_40_shards_layouts_and_oversized() {
 
             // Gather slice.
             let gspans = [(4096u64, 211usize), (9001, 333)];
-            reads.push(ScatterRead {
-                fingerprint: Arc::clone(&fps[s]),
-                layout: SliceLayout::gather(0, gspans),
-                destination_offset: cursor,
-                size_bytes: 544,
-            });
+            owned_layouts.push((s, SliceLayout::gather(gspans), cursor, 544));
             for (o, l) in gspans {
                 expected.extend_from_slice(&shard_data[s][o as usize..o as usize + l]);
             }
             cursor += 544;
         }
 
+        let reads: Vec<FileRead<'_>> = owned_layouts
+            .iter()
+            .map(|(s, layout, destination_offset, size_bytes)| FileRead {
+                fingerprint: fps[*s].as_ref(),
+                layout,
+                start_byte: 0,
+                destination_index: 0,
+                destination_offset: *destination_offset,
+                size_bytes: *size_bytes,
+                require_full: true,
+            })
+            .collect();
         let mut out = vec![0xEEu8; cursor];
-        reader.read_scatter_into(&mut out, &reads).unwrap();
+        reader.read_scatter_ranges(&mut out, &reads).unwrap();
         assert_eq!(out, expected);
-        assert!(reader.handles.lock().by_path.len() <= MAX_CACHED_HANDLES);
+        assert!(reader.handles.lock().entries.len() <= MAX_CACHED_HANDLES);
     }
 }
 
@@ -291,81 +313,48 @@ fn read_scatter_into_rejects_overlap_oob_and_mutated_file() {
         .unwrap();
     let fp = Arc::new(FileFingerprint::from_path(&p).unwrap());
     let reader = DirectFileReader::new(true);
+    let layout0 = SliceLayout::Contiguous { offset: 0 };
+    let layout64 = SliceLayout::Contiguous { offset: 64 };
+    let layout_oob = SliceLayout::Contiguous { offset: 8150 };
+    let mk_read = |layout, destination_offset, size_bytes| FileRead {
+        fingerprint: fp.as_ref(),
+        layout,
+        start_byte: 0,
+        destination_index: 0,
+        destination_offset,
+        size_bytes,
+        require_full: true,
+    };
 
     // Overlapping destination ranges must fail before reading.
     let mut dst = vec![0u8; 256];
     let err = reader
-        .read_scatter_into(
+        .read_scatter_ranges(
             &mut dst,
-            &[
-                ScatterRead {
-                    fingerprint: Arc::clone(&fp),
-                    layout: SliceLayout::Contiguous { offset: 0 },
-                    destination_offset: 0,
-                    size_bytes: 64,
-                },
-                ScatterRead {
-                    fingerprint: Arc::clone(&fp),
-                    layout: SliceLayout::Contiguous { offset: 64 },
-                    destination_offset: 32,
-                    size_bytes: 64,
-                },
-            ],
+            &[mk_read(&layout0, 0, 64), mk_read(&layout64, 32, 64)],
         )
         .unwrap_err();
     assert!(matches!(err, LoaderError::InvalidArgument(_)));
 
     // Out-of-bounds destination offset + overflow.
     let err = reader
-        .read_scatter_into(
-            &mut dst,
-            &[ScatterRead {
-                fingerprint: Arc::clone(&fp),
-                layout: SliceLayout::Contiguous { offset: 0 },
-                destination_offset: 200,
-                size_bytes: 64,
-            }],
-        )
+        .read_scatter_ranges(&mut dst, &[mk_read(&layout0, 200, 64)])
         .unwrap_err();
     assert!(matches!(err, LoaderError::InvalidArgument(_)));
     let err = reader
-        .read_scatter_into(
-            &mut dst,
-            &[ScatterRead {
-                fingerprint: Arc::clone(&fp),
-                layout: SliceLayout::Contiguous { offset: 0 },
-                destination_offset: usize::MAX,
-                size_bytes: 4,
-            }],
-        )
+        .read_scatter_ranges(&mut dst, &[mk_read(&layout0, usize::MAX, 4)])
         .unwrap_err();
     assert!(matches!(err, LoaderError::InvalidArgument(_)));
 
     // Out-of-bounds file offset -> CheckpointError.
     let err = reader
-        .read_scatter_into(
-            &mut dst,
-            &[ScatterRead {
-                fingerprint: Arc::clone(&fp),
-                layout: SliceLayout::Contiguous { offset: 8150 },
-                destination_offset: 0,
-                size_bytes: 64,
-            }],
-        )
+        .read_scatter_ranges(&mut dst, &[mk_read(&layout_oob, 0, 64)])
         .unwrap_err();
     assert!(matches!(err, LoaderError::Checkpoint(_)));
 
     // Mutated file detected even after an earlier read cached the handle.
     reader
-        .read_scatter_into(
-            &mut dst,
-            &[ScatterRead {
-                fingerprint: Arc::clone(&fp),
-                layout: SliceLayout::Contiguous { offset: 0 },
-                destination_offset: 0,
-                size_bytes: 64,
-            }],
-        )
+        .read_scatter_ranges(&mut dst, &[mk_read(&layout0, 0, 64)])
         .unwrap();
     assert_eq!(&dst[..64], &[0x5Au8; 64]);
     let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
@@ -373,15 +362,7 @@ fn read_scatter_into_rejects_overlap_oob_and_mutated_file() {
     drop(f);
 
     let err = reader
-        .read_scatter_into(
-            &mut dst,
-            &[ScatterRead {
-                fingerprint: Arc::clone(&fp),
-                layout: SliceLayout::Contiguous { offset: 0 },
-                destination_offset: 0,
-                size_bytes: 64,
-            }],
-        )
+        .read_scatter_ranges(&mut dst, &[mk_read(&layout0, 0, 64)])
         .unwrap_err();
     assert!(matches!(err, LoaderError::Checkpoint(_)));
 }
@@ -407,6 +388,7 @@ fn red_first_unaligned_contiguous_and_adjacent_experts_must_not_overlap_4k_pages
                 &SliceLayout::Contiguous {
                     offset: unaligned_base + (i * expert_bytes) as u64,
                 },
+                0,
                 0,
                 i * expert_bytes,
                 expert_bytes,
@@ -463,12 +445,14 @@ fn smart_gap_bridging_coalesces_tiny_and_small_gaps_without_amplifying_2bpw_weig
         ReadSpan {
             file_index: 0,
             offset: 0,
+            destination_index: 0,
             destination_offset: 0,
             size_bytes: 64 * 1024,
         },
         ReadSpan {
             file_index: 0,
             offset: (64 + 16) * 1024,
+            destination_index: 0,
             destination_offset: 64 * 1024,
             size_bytes: 64 * 1024,
         },
@@ -482,12 +466,14 @@ fn smart_gap_bridging_coalesces_tiny_and_small_gaps_without_amplifying_2bpw_weig
         ReadSpan {
             file_index: 0,
             offset: 0,
+            destination_index: 0,
             destination_offset: 0,
             size_bytes: 64 * 1024,
         },
         ReadSpan {
             file_index: 0,
             offset: 128 * 1024,
+            destination_index: 0,
             destination_offset: 64 * 1024,
             size_bytes: 64 * 1024,
         },
@@ -500,12 +486,14 @@ fn smart_gap_bridging_coalesces_tiny_and_small_gaps_without_amplifying_2bpw_weig
         ReadSpan {
             file_index: 0,
             offset: 0,
+            destination_index: 0,
             destination_offset: 0,
             size_bytes: 16 * 1024,
         },
         ReadSpan {
             file_index: 0,
             offset: (16 + 64) * 1024,
+            destination_index: 0,
             destination_offset: 16 * 1024,
             size_bytes: 16 * 1024,
         },
@@ -519,12 +507,14 @@ fn smart_gap_bridging_coalesces_tiny_and_small_gaps_without_amplifying_2bpw_weig
         ReadSpan {
             file_index: 0,
             offset: 0,
+            destination_index: 0,
             destination_offset: 0,
             size_bytes: 4 * 1024,
         },
         ReadSpan {
             file_index: 0,
             offset: (4 + 68) * 1024,
+            destination_index: 0,
             destination_offset: 4 * 1024,
             size_bytes: 4 * 1024,
         },
@@ -543,18 +533,21 @@ fn balanced_partition_trims_interior_gaps_and_clips_straddling_duplicate_spans()
         ReadSpan {
             file_index: 0,
             offset: 1000,
+            destination_index: 0,
             destination_offset: 0,
             size_bytes: 60 * 1024,
         },
         ReadSpan {
             file_index: 0,
             offset: 1000, // duplicate source range into distinct destination
+            destination_index: 0,
             destination_offset: 60 * 1024,
             size_bytes: 60 * 1024,
         },
         ReadSpan {
             file_index: 0,
             offset: 80 * 1024, // 16 KiB aligned gap after 64 KiB
+            destination_index: 0,
             destination_offset: 120 * 1024,
             size_bytes: 60 * 1024,
         },
@@ -609,9 +602,9 @@ fn read_scatter_into_unaligned_multi_slab_wave_direct_and_buffered() {
     let expert_scale = 2 * 1024;
     let active_experts = [0usize, 1, 2, 4, 5, 7];
 
-    for enable_direct in [false, true] {
-        let reader = DirectFileReader::new(enable_direct);
-        let mut reads = Vec::new();
+    for direct_io in [false, true] {
+        let reader = DirectFileReader::new(direct_io);
+        let mut owned: Vec<(SliceLayout, usize, usize)> = Vec::new();
         let mut expected = Vec::new();
         let mut cursor = 0usize;
 
@@ -624,18 +617,25 @@ fn read_scatter_into_unaligned_multi_slab_wave_direct_and_buffered() {
                 (d_off, expert_down),
                 (s_off, expert_scale),
             ] {
-                reads.push(ScatterRead {
-                    fingerprint: Arc::clone(&fp),
-                    layout: SliceLayout::Contiguous { offset: off as u64 },
-                    destination_offset: cursor,
-                    size_bytes: len,
-                });
+                owned.push((SliceLayout::Contiguous { offset: off as u64 }, cursor, len));
                 expected.extend_from_slice(&data[off..off + len]);
                 cursor += len;
             }
         }
+        let reads: Vec<FileRead<'_>> = owned
+            .iter()
+            .map(|(layout, destination_offset, size_bytes)| FileRead {
+                fingerprint: fp.as_ref(),
+                layout,
+                start_byte: 0,
+                destination_index: 0,
+                destination_offset: *destination_offset,
+                size_bytes: *size_bytes,
+                require_full: true,
+            })
+            .collect();
         let mut out = vec![0u8; cursor];
-        reader.read_scatter_into(&mut out, &reads).unwrap();
+        reader.read_scatter_ranges(&mut out, &reads).unwrap();
         assert_eq!(out, expected);
     }
 }
@@ -647,18 +647,21 @@ fn plan_read_operations_strips_zero_byte_spans_and_avoids_u64_max_overflow() {
             ReadSpan {
                 file_index: 0,
                 offset: 4096,
+                destination_index: 0,
                 destination_offset: 0,
                 size_bytes: 0,
             },
             ReadSpan {
                 file_index: 0,
                 offset: 8192,
+                destination_index: 0,
                 destination_offset: 0,
                 size_bytes: 512,
             },
             ReadSpan {
                 file_index: 0,
                 offset: 12288,
+                destination_index: 0,
                 destination_offset: 512,
                 size_bytes: 0,
             },
@@ -673,6 +676,7 @@ fn plan_read_operations_strips_zero_byte_spans_and_avoids_u64_max_overflow() {
         let mut only_empty = vec![ReadSpan {
             file_index: 0,
             offset: 4096,
+            destination_index: 0,
             destination_offset: 0,
             size_bytes: 0,
         }];
@@ -688,6 +692,7 @@ fn plan_read_operations_strips_zero_byte_spans_and_avoids_u64_max_overflow() {
     let mut high_spans = vec![ReadSpan {
         file_index: 0,
         offset: start + 100,
+        destination_index: 0,
         destination_offset: 0,
         size_bytes: (total - 200) as usize,
     }];
@@ -737,18 +742,21 @@ fn row_store_plan_splits_oversized_and_avoids_4k_overlap_without_bridging_gaps()
         ReadSpan {
             file_index: 0,
             offset: 2048,
+            destination_index: 0,
             destination_offset: 0,
             size_bytes: 10 * 1024,
         },
         ReadSpan {
             file_index: 0,
             offset: 12 * 1024,
+            destination_index: 0,
             destination_offset: 10 * 1024,
             size_bytes: 10 * 1024,
         },
         ReadSpan {
             file_index: 0,
             offset: 28 * 1024, // 4 KiB gap after 24 KiB aligned end -> separate op
+            destination_index: 0,
             destination_offset: 20 * 1024,
             size_bytes: 4 * 1024,
         },
@@ -831,17 +839,21 @@ fn concurrent_direct_reader_and_async_page_reader_dual_ring_stress() {
             scope.spawn(move || {
                 let mut dst = vec![0u8; 1024 * 1024];
                 let base = (tid * 512 * 1024) + 128; // unaligned multi-op scatter
-                let read = ScatterRead {
-                    fingerprint: fp,
-                    layout: SliceLayout::Contiguous {
-                        offset: base as u64,
-                    },
+                let layout = SliceLayout::Contiguous {
+                    offset: base as u64,
+                };
+                let read = FileRead {
+                    fingerprint: fp.as_ref(),
+                    layout: &layout,
+                    start_byte: 0,
+                    destination_index: 0,
                     destination_offset: 0,
                     size_bytes: dst.len(),
+                    require_full: true,
                 };
                 for _ in 0..4 {
                     reader
-                        .read_scatter_into(&mut dst, std::slice::from_ref(&read))
+                        .read_scatter_ranges(&mut dst, std::slice::from_ref(&read))
                         .unwrap();
                     assert_eq!(dst.as_slice(), &payload[base..base + dst.len()]);
                 }
@@ -866,15 +878,19 @@ fn concurrent_direct_reader_and_async_page_reader_dual_ring_stress() {
                     .map(|r| ReadSpan {
                         file_index: 0,
                         offset: ((tid * 64 + r * 3) * row_bytes + 512) as u64,
+                        destination_index: 0,
                         destination_offset: r * row_bytes,
                         size_bytes: row_bytes,
                     })
                     .collect();
                 let ops = plan_read_operations(&mut spans, PlanConfig::ROW_STORE).unwrap();
                 for _ in 0..4 {
-                    page_reader
-                        .read_operations(files, &ops, &spans, &mut dst)
-                        .unwrap();
+                    // SAFETY: `spans` target pairwise disjoint `row_bytes` slices inside `dst`.
+                    unsafe {
+                        page_reader
+                            .read_operations(files, &ops, &spans, &mut dst)
+                            .unwrap();
+                    }
                     for span in &spans {
                         let start = span.offset as usize;
                         assert_eq!(
@@ -887,4 +903,73 @@ fn concurrent_direct_reader_and_async_page_reader_dual_ring_stress() {
             });
         }
     });
+}
+
+#[cfg_attr(miri, ignore = "requires OS O_NONBLOCK/O_DIRECT file syscalls")]
+#[test]
+fn file_tensor_read_into_writes_caller_buffer_and_enforces_bounds() {
+    use crate::safetensors::{DType, FileSegment};
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("tensor.bin");
+    let data: Vec<u8> = (0..8192usize)
+        .map(|i| ((i * 19 + 3) & 0xFF) as u8)
+        .collect();
+    File::create(&p).unwrap().write_all(&data).unwrap();
+    let fp = Arc::new(FileFingerprint::from_path(&p).unwrap());
+
+    let tensor = FileTensor {
+        segments: Arc::from([
+            FileSegment {
+                fingerprint: Arc::clone(&fp),
+                layout: SliceLayout::Contiguous { offset: 128 },
+                nbytes: 512,
+            },
+            FileSegment {
+                fingerprint: Arc::clone(&fp),
+                layout: SliceLayout::Contiguous { offset: 2048 },
+                nbytes: 256,
+            },
+        ]),
+        nbytes: 768,
+        dtype: DType::U8,
+        shape: vec![768],
+    };
+
+    // Wrong destination length and exceeded max_bytes fail before reading.
+    assert!(matches!(
+        tensor.read_into(&mut [0u8; 767], None),
+        Err(LoaderError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        tensor.read_into(&mut [0u8; 768], Some(767)),
+        Err(LoaderError::InvalidArgument(_))
+    ));
+
+    let mut dst = vec![0xAAu8; 768];
+    tensor.read_into(&mut dst, Some(768)).unwrap();
+    assert_eq!(&dst[..512], &data[128..640]);
+    assert_eq!(&dst[512..], &data[2048..2304]);
+    assert_eq!(dst, tensor.read_bytes().unwrap());
+
+    // `read_into_raw` validates bounds/max_bytes before touching destination memory and safely
+    // populates an uninitialized `MaybeUninit<u8>` buffer.
+    let mut sentinel = vec![0x5Au8; 768];
+    // SAFETY: `sentinel` is a live writable 768-byte buffer.
+    let err_len = unsafe { tensor.read_into_raw(sentinel.as_mut_ptr(), 767, None) };
+    assert!(matches!(err_len, Err(LoaderError::InvalidArgument(_))));
+    // SAFETY: `sentinel` is a live writable 768-byte buffer.
+    let err_max = unsafe { tensor.read_into_raw(sentinel.as_mut_ptr(), 768, Some(767)) };
+    assert!(matches!(err_max, Err(LoaderError::InvalidArgument(_))));
+    assert!(sentinel.iter().all(|&b| b == 0x5A));
+
+    let mut uninit = [std::mem::MaybeUninit::<u8>::uninit(); 768];
+    // SAFETY: `uninit` is exclusively writable for 768 bytes.
+    unsafe {
+        tensor
+            .read_into_raw(uninit.as_mut_ptr().cast::<u8>(), uninit.len(), Some(768))
+            .unwrap();
+        let got: Vec<u8> = uninit.iter().map(|b| b.assume_init()).collect();
+        assert_eq!(got, dst);
+    }
 }

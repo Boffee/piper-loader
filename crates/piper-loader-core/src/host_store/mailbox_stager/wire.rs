@@ -1,4 +1,4 @@
-//! Binary wire ABI constants, slot layout, `BounceRegion`, and `SlotView`
+//! Binary wire ABI constants, slot layout, `BounceLayout`, and `SlotView`
 //! matching `piper_kernels.cache.HostMailbox`.
 
 use std::sync::Arc;
@@ -121,7 +121,7 @@ pub(super) const fn compute_mailbox_ring_bytes(
     Some((offset_fault, ring_bytes))
 }
 
-pub(super) struct BounceRegion {
+pub(super) struct BounceLayout {
     pub(super) host_pointer: usize,
     pub(super) device_pointer: u64,
     pub(super) size_bytes: usize,
@@ -130,7 +130,7 @@ pub(super) struct BounceRegion {
     pub(super) max_entries: usize,
 }
 
-impl BounceRegion {
+impl BounceLayout {
     pub(super) fn allocate(
         runtime: &Arc<dyn GpuRuntime>,
         device_id: i32,
@@ -155,7 +155,7 @@ impl BounceRegion {
         let allocated_bytes = cursor.max(MAILBOX_ALIGNMENT);
         let buffer = MappedHostBuffer::allocate(Arc::clone(runtime), allocated_bytes)?;
         let device_pointer = buffer.get_device_pointer(device_id)? as u64;
-        let region = Self {
+        let layout = Self {
             host_pointer: buffer.host_pointer(),
             device_pointer,
             size_bytes: buffer.size_bytes(),
@@ -163,11 +163,11 @@ impl BounceRegion {
             slab_strides,
             max_entries,
         };
-        Ok((buffer, region))
+        Ok((buffer, layout))
     }
 
     #[inline]
-    pub(super) fn get_slot_pointers(
+    pub(super) fn get_bounce_pointers(
         &self,
         slab: usize,
         index: usize,

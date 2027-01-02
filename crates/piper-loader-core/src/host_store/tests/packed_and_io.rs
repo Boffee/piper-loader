@@ -73,7 +73,7 @@ fn strided_and_gather_file_weights_and_packed_records_transfer_in_one_dma() {
             nbytes: 64,
         })
         .unwrap();
-    let gather_layout = SliceLayout::gather(0, [(1, 5), (22, 7), (99, 4)]);
+    let gather_layout = SliceLayout::gather([(1, 5), (22, 7), (99, 4)]);
     let w_gather = store
         .register_entry(EntryBacking::File {
             fingerprint: fp.clone(),
@@ -163,7 +163,7 @@ fn uncached_strided_and_gather_stream_incrementally_across_chunks() {
 
     // Gather of 3 variable-length spans totaling 9,500B.
     let g_spans = [(50u64, 3000usize), (6000, 3500), (14_000, 3000)];
-    let gather = SliceLayout::gather(0, g_spans);
+    let gather = SliceLayout::gather(g_spans);
     let mut exp_gather = Vec::with_capacity(9500);
     for (off, len) in g_spans {
         exp_gather.extend_from_slice(&data[off as usize..off as usize + len]);

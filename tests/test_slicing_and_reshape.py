@@ -27,7 +27,7 @@ from piper_loader import (
     QuantizedWeightSpec,
     SafetensorsIndex,
 )
-from piper_loader.checkpoint import _MAX_CPU_VALIDATED_SLOT_BYTES as MAX_CPU_VALIDATED_SLOT_BYTES
+from piper_loader.checkpoint import _MAX_CPU_VALIDATED_FIELD_BYTES as MAX_CPU_VALIDATED_FIELD_BYTES
 from tests._helpers import (
     GPU,
     MULTI_GPU,
@@ -177,7 +177,7 @@ def test_file_tensor_dim0_and_dim1_narrow_split_and_chaining(tmp_path: Path) -> 
     assert torch.equal(r_strided.read_cpu(), bf16[:, :10].reshape(8, 20))
     assert torch.equal(r_strided.narrow(0, 2, 3).read_cpu(), bf16[:, :10].reshape(8, 20)[2:5])
     with pytest.raises(ValueError, match="does not align"):
-        r_strided.narrow(1, 2, 6)
+        r_strided.narrow(1, 8, 6)
 
     # 3-D slicing on dim=1 and dim=2.
     s3_d1 = w3.narrow(1, 2, 3)
@@ -343,7 +343,7 @@ def test_quantized_weight_spec_slicing_cpu_parity_all_formats(
     orig_read_cpu = FileTensor.read_cpu
 
     def _spy_read_cpu(self: FileTensor, *, max_bytes: int | None = None) -> torch.Tensor:
-        assert max_bytes == MAX_CPU_VALIDATED_SLOT_BYTES
+        assert max_bytes == MAX_CPU_VALIDATED_FIELD_BYTES
         read_shapes.append(self.shape)
         return orig_read_cpu(self, max_bytes=max_bytes)
 
@@ -658,7 +658,9 @@ def test_safetensors_checkpoint_error_taxonomy(tmp_path: Path) -> None:
         SafetensorsIndex.open(bad_meta)
 
 
-def test_quantized_weight_spec_logical_metadata_properties(tmp_path: Path) -> None:
+def test_quantized_weight_spec_logical_metadata_properties(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     torch.manual_seed(31)
     q_int8_2d = ConvRotInt8Tensor.from_hp(torch.randn(64, 128, dtype=torch.bfloat16), group_size=64)
     q_int8_5d = ConvRotInt8Tensor.from_hp(
@@ -693,16 +695,27 @@ def test_quantized_weight_spec_logical_metadata_properties(tmp_path: Path) -> No
     assert col_tv.ndim == 2
     assert col_tv.numel() == 32 * 256
 
-    # Unlink backing file first to prove shape/dtype/ndim/numel perform zero disk I/O.
+    # Unlink backing file first to prove shape/dtype/ndim/numel perform zero disk I/O
+    # AND zero repeated `to_meta()` constructions after initialization.
     ckpt.unlink()
+    to_meta_calls = 0
+    orig_to_meta = QuantizedWeightSpec.to_meta
+
+    def _spy_to_meta(self: QuantizedWeightSpec) -> torch.Tensor:
+        nonlocal to_meta_calls
+        to_meta_calls += 1
+        return orig_to_meta(self)
+
+    monkeypatch.setattr(QuantizedWeightSpec, "to_meta", _spy_to_meta)
     for prefix, qw, _, _, _ in entries:
         spec = specs[prefix]
         assert spec.shape == tuple(qw.shape)
         assert spec.dtype is qw.dtype
         assert spec.ndim == qw.ndim
         assert spec.numel() == qw.numel()
-        # Repeated access hits cached logical metadata.
         assert spec.shape == tuple(qw.shape)
+    assert to_meta_calls == 0
+    monkeypatch.undo()
 
     # Also verify metadata after narrow/split on int8 (no cpu_validated_slots).
     narrow_i2d = specs["i2d"].narrow(0, 8, 24)
@@ -710,6 +723,36 @@ def test_quantized_weight_spec_logical_metadata_properties(tmp_path: Path) -> No
     assert narrow_i2d.dtype is torch.bfloat16
     assert narrow_i2d.ndim == 2
     assert narrow_i2d.numel() == 24 * 128
+
+
+def test_file_tensor_identity_symlink_dedup_and_unbind_stack_roundtrip(tmp_path: Path) -> None:
+    src = torch.arange(24, dtype=torch.bfloat16).reshape(2, 3, 4)
+    real_path = tmp_path / "real.safetensors"
+    save_file({"w": src}, real_path)
+    link_path = tmp_path / "alias.safetensors"
+    ft_real = SafetensorsIndex.open(real_path)["w"]
+    host = HostStore(
+        GpuRuntime.create_fake(), max_pinned_bytes=1 << 20, max_pageable_bytes=0
+    )
+    try:
+        link_path.symlink_to(real_path)
+    except OSError:
+        # Unprivileged Windows environments cannot create symlinks; still verify unbind/stack below.
+        pass
+    else:
+        ft_link = SafetensorsIndex.open(link_path)["w"]
+        assert ft_real._get_identity_key() == ft_link._get_identity_key()
+        assert hash(ft_real._get_identity_key()) == hash(ft_link._get_identity_key())
+        assert host._register_cached_file(ft_real) == host._register_cached_file(ft_link)
+
+    # Rust-backed unbind + stack roundtrip across dim=0 and negative dim=-1.
+    u0 = ft_real.unbind(0)
+    assert len(u0) == 2 and all(part.shape == (3, 4) for part in u0)
+    assert torch.equal(FileTensor.stack(u0, dim=0).read_cpu(), src)
+    u_last = ft_real.unbind(-1)
+    assert len(u_last) == 4
+    for col, part in enumerate(u_last):
+        assert part.shape == (2, 3) and torch.equal(part.read_cpu(), src[:, :, col])
 
 
 def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Path) -> None:
@@ -754,9 +797,9 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
         with pytest.raises(CheckpointError, match="regular file"):
             SafetensorsIndex.open(fifo)
 
-    # 2. Public QuantizedWeightSpec.narrow()/split() and validate_cpu_slots_if_required() cap
+    # 2. Public QuantizedWeightSpec.narrow()/split() and validate_cpu_fields_if_required() cap
     # oversized `row_offsets` reads on a real ConvRotTrellisTensor before touching disk.
-    rows = (MAX_CPU_VALIDATED_SLOT_BYTES // 4) + 16
+    rows = (MAX_CPU_VALIDATED_FIELD_BYTES // 4) + 16
     slots_meta: list[tuple[str, str, list[int], int]] = [
         ("bitstreams", "U8", [4], 4),
         ("block_scales", "U8", [rows, 1], rows),
@@ -772,7 +815,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
     big_idx = SafetensorsIndex.open(big_st)
     big_st.unlink()  # proves max_bytes triggers before touching disk!
 
-    from piper_loader._quantized import register_quantized, validate_cpu_slots_if_required
+    from piper_loader._quantized import register_quantized, validate_cpu_fields_if_required
 
     spec = QuantizedWeightSpec(
         ConvRotTrellisTensor,
@@ -788,7 +831,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
     host = HostStore(rt, max_pinned_bytes=1 << 20, max_pageable_bytes=0)
     reg = register_quantized(host, spec)
     with pytest.raises(ValueError, match="exceeds max_bytes"):
-        validate_cpu_slots_if_required(host, reg)
+        validate_cpu_fields_if_required(host, reg)
 
     spec_3d = QuantizedWeightSpec(
         ConvRotTrellisTensor,
@@ -837,3 +880,29 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
                 "m.alpha": torch.tensor(float("nan"), dtype=torch.float32),
             }
         )
+
+
+def test_strided2d_single_run_subslice_and_cat_full_count_1(tmp_path: Path) -> None:
+    """1-run StridedSlotSpan on Strided2D and multi-segment cat where full_count == 1."""
+    ckpt = tmp_path / "strided_single_run.safetensors"
+    w1 = torch.arange(8 * 16, dtype=torch.int16).reshape(8, 16)
+    w2 = (torch.arange(4 * 16, dtype=torch.int16) + 1000).reshape(4, 16)
+    save_file({"w1": w1, "w2": w2}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+
+    # 1. 1-run interior sub-slice on Strided2D (num_runs == 1 column-slicing a Strided2D FileTensor).
+    n1 = idx["w1"].narrow(1, 2, 10)  # [8, 10] Strided2D
+    n2 = idx["w2"].narrow(1, 2, 10)  # [4, 10] Strided2D
+    one_run = FileTensor._from_raw(n1._raw.slice_strided_elements(1 * 10 + 3, 4, 10, 1, [1, 4]))
+    assert torch.equal(one_run.read_cpu(), w1[1:2, 5:9])
+
+    # 2. Multi-row-stride narrow on reshaped Strided2D (`stride_bytes.is_multiple_of(base_run_u64)`).
+    reshaped = n1.reshape(4, 20)
+    assert torch.equal(reshaped.narrow(1, 2, 6).read_cpu(), w1[:, 2:12].reshape(4, 20)[:, 2:8])
+
+    # 3. Multi-segment FileTensor.cat of two Strided2D tensors where full_count == 1 lands in segment 2
+    #    (e.g., rows [4..9): 4 runs in n1 [8, 10] and 1 run in n2 [4, 10]).
+    catted = FileTensor.cat([n1, n2], dim=0)  # [12, 10]
+    sliced = FileTensor._from_raw(catted._raw.slice_strided_elements(4 * 10 + 2, 5, 10, 5, [5, 5]))
+    expected = torch.cat([w1[:, 2:12], w2[:, 2:12]], dim=0)[4:9, 2:7]
+    assert torch.equal(sliced.read_cpu(), expected)

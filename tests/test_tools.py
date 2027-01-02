@@ -1,15 +1,15 @@
-"""Offline unit tests for ``tools/audit_dependencies.py``, ``tools/check.py``, and ``tools/sync_cpu_ci.py``."""
+"""Offline unit tests for ``tools/{_scan,audit_dependencies,check,sync_cpu_ci}.py``."""
 
 from __future__ import annotations
 
 import os
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
-from tools import audit_dependencies, check, sync_cpu_ci
+from tools import _scan, audit_dependencies, check, sync_cpu_ci
 from tools.audit_dependencies import (
     IGNORED_VULNS,
     PIP_AUDIT_EXCLUDE_NEWER,
@@ -465,3 +465,121 @@ def test_check_run_plan_fails_fast_and_formats_gha_groups(
     assert check.run_plan([check.CheckStep("ok-step", ("cmd-ok",))], cwd=tmp_path) == 0
     local_out = capsys.readouterr().out
     assert "==> ok-step: cmd-ok" in local_out
+
+
+def test_scan_rust_stripping_and_cfg_test_token_filtering() -> None:
+    src = r'''
+// crate::comment::ignored
+/* outer /* nested crate::comment::nested */
+   still comment */
+const S: &str = "line 1 \
+    crate::string::ignored";
+const R: &str = r#"crate::raw::ignored"#;
+const B: &[u8] = br#"crate::braw::ignored"#;
+const Q: char = '"';
+pub fn live<'a, 'static>(x: &'a u8) -> &'a u8 { x }
+#[allow(dead_code)]
+#[cfg(test)]
+const TEST_EXPR: usize = { 1 } + crate::test_only::Y;
+#[cfg(test)]
+mod tests { use super::secret; }
+#[cfg(all(test, not(miri)))]
+fn miri_skipped_test_helper() { let _ = hidden_in_all; }
+#[cfg(not(test))]
+fn kept_non_test_fn() {}
+#[cfg(any(test, unix))]
+fn kept_any_fn() {}
+pub struct WithCfgField {
+    #[cfg(test)]
+    pub test_map: HashMap<String, Vec<usize>>,
+    pub kept_field: u32,
+}
+fn init_literal(x: i32, y: i32, z: i32, w: i32) {
+    let _ = S {
+        #[cfg(test)]
+        cmp_field: x < y,
+        kept_lit: z > w,
+    };
+}
+#[derive(Debug)]
+pub struct Kept;
+'''
+    stripped = _scan.strip_rust_comments_and_strings(src)
+    assert "ignored" not in stripped
+    assert stripped.count("\n") == src.count("\n")
+
+    tokens = _scan.strip_cfg_test_tokens(_scan.tokenize_rust(src))
+    assert "TEST_EXPR" not in tokens
+    assert "test_only" not in tokens
+    assert "secret" not in tokens
+    assert "miri_skipped_test_helper" not in tokens
+    assert "hidden_in_all" not in tokens
+    assert "test_map" not in tokens
+    assert "HashMap" not in tokens
+    assert "cmp_field" not in tokens
+    assert "kept_non_test_fn" in tokens
+    assert "kept_any_fn" in tokens
+    assert "kept_field" in tokens
+    assert "kept_lit" in tokens
+    assert "live" in tokens
+    assert "'a" in tokens
+    assert "Kept" in tokens
+    assert "derive" in tokens
+
+
+def test_scan_manifest_layout_discovery_and_windows_paths(tmp_path: Path) -> None:
+    assert _scan.is_rust_test_path(PureWindowsPath(r"host_store\tests\extra.rs"))
+    assert _scan.is_rust_test_path(PureWindowsPath(r"host_store\tests.rs"))
+    assert not _scan.is_rust_test_path(PureWindowsPath(r"host_store\test_helpers.rs"))
+    assert _scan.rust_module_path(PureWindowsPath("lib.rs")) == ()
+    assert _scan.rust_module_path(PureWindowsPath(r"sub\mod.rs")) == ("sub",)
+    assert _scan.rust_module_path(PureWindowsPath(r"sub\item.rs")) == ("sub", "item")
+
+    manifest = tmp_path / "architecture.toml"
+    manifest.write_text(
+        'python_root = "src/pkg"\n'
+        'rust_core_root = "crates/core/src"\n'
+        'rust_ffi_root = "src"\n'
+        '[components.py_a]\npath = "src/pkg/a.py"\n'
+        '[components.py_dup]\npaths = ["src/pkg"]\n'
+        '[components.ffi]\npath = "src/lib.rs"\n'
+        '[components.core]\npath = "crates/core/src/a.rs"\n',
+        encoding="utf-8",
+    )
+    for rel in (
+        "src/pkg/a.py",
+        "src/lib.rs",
+        "crates/core/src/lib.rs",
+        "crates/core/src/a.rs",
+        "crates/core/src/orphan.rs",
+        "crates/core/src/tests.rs",
+        "crates/core/src/sub/tests/extra.rs",
+    ):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+
+    layout = _scan.load_source_layout(manifest)
+    py_files, ffi_files, core_files = _scan.discover_source_files(layout, tmp_path)
+    assert [p.relative_to(tmp_path).as_posix() for p in py_files] == ["src/pkg/a.py"]
+    assert [p.relative_to(tmp_path).as_posix() for p in ffi_files] == ["src/lib.rs"]
+    assert [p.relative_to(tmp_path).as_posix() for p in core_files] == [
+        "crates/core/src/a.rs",
+        "crates/core/src/orphan.rs",
+    ]
+
+    mapped, errors = _scan.map_files_to_components(
+        [*py_files, *ffi_files, *core_files], layout.component_paths, tmp_path
+    )
+    assert {rel for _, rel, _ in mapped} == {"src/lib.rs", "crates/core/src/a.rs"}
+    assert any("ambiguous ownership for src/pkg/a.py" in e for e in errors)
+    assert any("unregistered source file" in e and "orphan.rs" in e for e in errors)
+
+    bad_manifest = tmp_path / "bad.toml"
+    bad_manifest.write_text(
+        'python_root = "src/pkg"\nrust_core_root = "c"\nrust_ffi_root = "s"\n'
+        '[components.bad]\npath = "a"\npaths = ["b"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="exactly one of 'path' or 'paths'"):
+        _scan.load_source_layout(bad_manifest)

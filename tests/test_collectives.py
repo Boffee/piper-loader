@@ -21,8 +21,8 @@ from piper_kernels.collectives import (
 from piper_kernels.ops import Norm
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-import piper_loader.collectives as collectives_mod
 from piper_loader import CollectiveGroup, GpuRuntime
+from piper_loader._staging import pack_u64_to_i64
 
 
 def _supported_gpu_indices() -> list[int]:
@@ -189,7 +189,7 @@ def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
 
     # Unsigned 64-bit pointer packing preserves bit-63 addresses cleanly in torch.int64.
     high_ptr = (1 << 63) + 0x180
-    packed = collectives_mod._pack_u64_to_i64(high_ptr)
+    packed = pack_u64_to_i64(high_ptr)
     assert packed < 0
     assert (packed & ((1 << 64) - 1)) == high_ptr
     t_ptr = torch.tensor([packed], dtype=torch.int64)
@@ -235,6 +235,23 @@ def test_collective_group_wddm_flush_del_and_partial_init_cleanup(
                 allow_unvalidated=True,
                 runtime=rt,
             )
+        assert rt._get_fake_stats()["live_mapped_allocations"] == 0
+
+        # Mid-allocation failure inside _allocate_mapped_host_buffers cleans up partial buffers.
+        alloc_calls = 0
+        orig_alloc = rt.allocate_mapped_host
+
+        def _fail_third_alloc(size_bytes: int):
+            nonlocal alloc_calls
+            alloc_calls += 1
+            if alloc_calls == 3:
+                raise RuntimeError("injected mapped host OOM")
+            return orig_alloc(size_bytes)
+
+        monkeypatch.setattr(rt, "allocate_mapped_host", _fail_third_alloc)
+        with pytest.raises(RuntimeError, match="injected mapped host OOM"):
+            CollectiveGroup([0, 1], transport="host_mapped", allow_unvalidated=True, runtime=rt)
+        monkeypatch.undo()
         assert rt._get_fake_stats()["live_mapped_allocations"] == 0
 
 
@@ -526,3 +543,49 @@ def test_live_2gpu_hip_or_cuda_graph_capture_and_poison_reset(transport: str) ->
             assert rec_r is not None
             torch.testing.assert_close(rec_r.cpu(), expected_rec, atol=1e-2, rtol=1e-2)
         assert group.read_poisoned_ranks() == ()
+
+
+def test_collective_group_validates_runtime_and_flush_stream_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject non-GpuRuntime in __init__ and bool/non-int stream in flush_stream."""
+    _stub_cuda_platform(monkeypatch, platform="linux", capability=(12, 0))
+    with pytest.raises(TypeError, match="GpuRuntime"):
+        CollectiveGroup(["cuda:0", "cuda:1"], runtime="not_a_runtime")  # type: ignore[arg-type]
+
+    rt = GpuRuntime.create_fake()
+    with FakeTensorMode():
+        group = CollectiveGroup(["cuda:0", "cuda:1"], transport="host_mapped", runtime=rt)
+        try:
+            with pytest.raises(TypeError, match="stream must be an int"):
+                group.flush_stream(0, stream=True)  # type: ignore[arg-type]
+            with pytest.raises(TypeError, match="stream must be an int"):
+                group.flush_stream(0, stream="0")  # type: ignore[arg-type]
+        finally:
+            group.close()
+
+
+def test_collective_group_rejects_capture_and_leaks_via_guard_on_init_sync_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`CollectiveGroup.__init__` rejects Graph capture and leaks host buffers via guard if init sync fails."""
+    _stub_cuda_platform(monkeypatch, platform="linux", capability=(12, 0))
+    rt_cap = GpuRuntime.create_fake()
+    rt_cap._raw.set_fake_capturing(True)
+    try:
+        with FakeTensorMode(), pytest.raises(RuntimeError, match="CUDA/HIP Graph capture"):
+            CollectiveGroup(["cuda:0", "cuda:1"], transport="host_mapped", runtime=rt_cap)
+        assert rt_cap._get_fake_stats()["live_mapped_allocations"] == 0
+    finally:
+        rt_cap._raw.set_fake_capturing(False)
+
+    # When initial device synchronization fails after allocating host_mapped buffers,
+    # DeviceSynchronizeGuard owns the leak-over-UAF contract (no unsynchronized _close_host_buffers).
+    rt_sync = GpuRuntime.create_fake()
+    rt_sync._raw.set_fake_fail_device_synchronize(True)
+    try:
+        with FakeTensorMode(), pytest.raises(RuntimeError, match="synchronize_device"):
+            CollectiveGroup(["cuda:0", "cuda:1"], transport="host_mapped", runtime=rt_sync)
+        assert rt_sync._get_fake_stats()["live_mapped_allocations"] == 4
+    finally:
+        rt_sync._raw.set_fake_fail_device_synchronize(False)

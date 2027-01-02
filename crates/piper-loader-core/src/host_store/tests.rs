@@ -11,6 +11,19 @@ use super::*;
 use crate::gpu_ffi::{FakeGpuRuntime, StreamHandle};
 use crate::safetensors::{FileFingerprint, SliceLayout};
 
+impl HostStore {
+    unsafe fn transfer_to_gpu(
+        &self,
+        id: EntryId,
+        destination_gpu_pointer: usize,
+        stream: StreamHandle,
+        device_id: Option<i32>,
+    ) -> Result<u64> {
+        // SAFETY: Preconditions forwarded directly from caller.
+        unsafe { self.transfer_batch_to_gpu(&[id], &[destination_gpu_pointer], stream, device_id) }
+    }
+}
+
 fn transfer_into(
     store: &HostStore,
     id: EntryId,

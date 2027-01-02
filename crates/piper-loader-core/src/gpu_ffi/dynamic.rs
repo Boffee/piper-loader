@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use libloading::Library;
 
-use super::pinned::PinnedHostRuntime;
 use super::{DeviceGuard, EventHandle, GpuBackendKind, GpuRuntime, PinnedHostRegion, StreamHandle};
 use crate::error::{LoaderError, Result};
 
@@ -75,7 +74,7 @@ struct GpuSymbols {
 /// runtime library on Linux and Windows.
 pub struct DynamicGpuRuntime {
     kind: GpuBackendKind,
-    _library: Option<Library>,
+    _library: Library,
     symbols: GpuSymbols,
 }
 
@@ -85,9 +84,9 @@ unsafe impl Send for DynamicGpuRuntime {}
 unsafe impl Sync for DynamicGpuRuntime {}
 
 impl DynamicGpuRuntime {
-    /// Load CUDA or ROCm/HIP dynamically, preferring whichever runtime is already
-    /// mapped into the current process (e.g. by PyTorch).
-    pub fn load_auto() -> Result<Self> {
+    /// Create a dynamic CUDA or ROCm/HIP runtime, preferring whichever library is
+    /// already mapped into the current process (e.g. by PyTorch).
+    pub fn create_auto() -> Result<Self> {
         if let Ok(rt) = Self::try_load_backend(GpuBackendKind::Cuda, true) {
             return Ok(rt);
         }
@@ -105,14 +104,14 @@ impl DynamicGpuRuntime {
         ))
     }
 
-    /// Explicitly load NVIDIA CUDA (`cudart`) runtime.
-    pub fn load_cuda() -> Result<Self> {
+    /// Explicitly create an NVIDIA CUDA (`cudart`) runtime.
+    pub fn create_cuda() -> Result<Self> {
         Self::try_load_backend(GpuBackendKind::Cuda, true)
             .or_else(|_| Self::try_load_backend(GpuBackendKind::Cuda, false))
     }
 
-    /// Explicitly load AMD ROCm (`amdhip64`) runtime.
-    pub fn load_hip() -> Result<Self> {
+    /// Explicitly create an AMD ROCm (`amdhip64`) runtime.
+    pub fn create_hip() -> Result<Self> {
         Self::try_load_backend(GpuBackendKind::Hip, true)
             .or_else(|_| Self::try_load_backend(GpuBackendKind::Hip, false))
     }
@@ -159,7 +158,7 @@ impl DynamicGpuRuntime {
             if let Ok(symbols) = unsafe { resolve_symbols(&library, kind, prefix) } {
                 return Ok(Self {
                     kind,
-                    _library: Some(library),
+                    _library: library,
                     symbols,
                 });
             }
@@ -171,7 +170,7 @@ impl DynamicGpuRuntime {
                 if let Ok(symbols) = unsafe { resolve_symbols(&library, kind, prefix) } {
                     return Ok(Self {
                         kind,
-                        _library: Some(library),
+                        _library: library,
                         symbols,
                     });
                 }
@@ -186,6 +185,10 @@ impl DynamicGpuRuntime {
         if code == 0 {
             return Ok(());
         }
+        // Clear this thread's sticky runtime error on every non-zero failure so recoverable
+        // errors (e.g. capture sync errors, fallback paths, teardown) never poison later calls.
+        // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears only thread-local error state.
+        let _ = unsafe { (self.symbols.get_last_error)() };
         // SAFETY: `{cuda,hip}GetErrorString` returns either null or a static NUL-terminated C string.
         let message = unsafe {
             let pointer = (self.symbols.get_error_string)(code);
@@ -201,19 +204,17 @@ impl DynamicGpuRuntime {
         )))
     }
 
-    fn validate_and_clear_code(&self, code: c_int, operation: &str) -> Result<()> {
-        if code != 0 {
-            // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears only this thread's
-            // sticky runtime error so fallback/drop recovery calls remain unpoisoned.
-            let _ = unsafe { (self.symbols.get_last_error)() };
-        }
-        self.validate_code(code, operation)
-    }
-
     fn validate_query_code(&self, code: c_int, operation: &str) -> Result<bool> {
         if code == 0 {
             Ok(true)
         } else if code == ERROR_NOT_READY {
+            if self.kind == GpuBackendKind::Hip {
+                // ROCm 6 (`libamdhip64.so.6`) leaves `hipErrorNotReady` sticky in thread-local
+                // `hipGetLastError()` on non-ready EventQuery/StreamQuery polls; clear it only on
+                // HIP so CUDA never consumes an unrelated thread-local error on pending polls.
+                // SAFETY: `hipGetLastError` takes no pointers and clears only thread-local state.
+                let _ = unsafe { (self.symbols.get_last_error)() };
+            }
             Ok(false)
         } else {
             self.validate_code(code, operation)?;
@@ -298,24 +299,19 @@ unsafe fn resolve_symbols(
     }
 }
 
-impl DynamicGpuRuntime {
-    unsafe fn register_host_raw(&self, pointer: *mut u8, size_bytes: usize) -> Result<()> {
-        // SAFETY: Caller guarantees `[pointer, pointer + size_bytes)` is a live page-aligned host allocation.
-        let code = unsafe {
-            (self.symbols.host_register)(
-                pointer.cast::<c_void>(),
-                size_bytes,
-                HOST_REGISTER_PORTABLE,
-            )
-        };
-        self.validate_and_clear_code(code, "HostRegister")
+impl GpuRuntime for DynamicGpuRuntime {
+    fn backend(&self) -> GpuBackendKind {
+        self.kind
     }
 
-    pub(super) unsafe fn register_mapped_host_raw(
-        &self,
-        pointer: *mut u8,
-        size_bytes: usize,
-    ) -> Result<bool> {
+    fn allocate_pinned_host(self: Arc<Self>, size_bytes: usize) -> Result<PinnedHostRegion> {
+        // On HIP, fine-grained coherent zero-copy requires `hipHostMalloc(..., Coherent)`;
+        // CUDA keeps 2 MiB THP OS allocation + `cudaHostRegister(Portable | Mapped)`.
+        let use_allocated_mapped = self.kind == GpuBackendKind::Hip;
+        PinnedHostRegion::allocate(self, size_bytes, use_allocated_mapped)
+    }
+
+    unsafe fn register_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<bool> {
         if self.kind == GpuBackendKind::Cuda {
             // SAFETY: Caller guarantees `[pointer, pointer + size_bytes)` is a live page-aligned host allocation.
             let code = unsafe {
@@ -329,35 +325,25 @@ impl DynamicGpuRuntime {
                 return Ok(true);
             }
             // Clear sticky error and fall back to Portable-only DMA registration.
-            // SAFETY: `get_last_error` takes no pointers and clears thread-local error state.
+            // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears thread-local error state.
             let _ = unsafe { (self.symbols.get_last_error)() };
         }
         // SAFETY: Caller guarantees `[pointer, pointer + size_bytes)` is a live page-aligned host allocation.
-        unsafe { self.register_host_raw(pointer, size_bytes)? };
+        let code = unsafe {
+            (self.symbols.host_register)(
+                pointer.cast::<c_void>(),
+                size_bytes,
+                HOST_REGISTER_PORTABLE,
+            )
+        };
+        self.validate_code(code, "HostRegister")?;
         Ok(false)
     }
 
-    pub(super) unsafe fn unregister_host_raw(&self, pointer: *mut u8) -> Result<()> {
-        // SAFETY: Caller guarantees `pointer` was registered via `host_register` and no DMA is in flight.
+    unsafe fn unregister_host(&self, pointer: *mut u8) -> Result<()> {
+        // SAFETY: Caller guarantees `pointer` was registered via `register_host` and no DMA is in flight.
         let code = unsafe { (self.symbols.host_unregister)(pointer.cast::<c_void>()) };
-        self.validate_and_clear_code(code, "HostUnregister")
-    }
-}
-
-impl GpuRuntime for DynamicGpuRuntime {
-    fn backend(&self) -> GpuBackendKind {
-        self.kind
-    }
-
-    fn allocate_pinned_host(self: Arc<Self>, size_bytes: usize) -> Result<PinnedHostRegion> {
-        // On HIP, fine-grained coherent zero-copy requires `hipHostMalloc(..., Coherent)`;
-        // CUDA keeps 2 MiB THP OS allocation + `cudaHostRegister(Portable | Mapped)`.
-        let use_allocated_mapped = self.kind == GpuBackendKind::Hip;
-        PinnedHostRegion::allocate(
-            PinnedHostRuntime::Dynamic(self),
-            size_bytes,
-            use_allocated_mapped,
-        )
+        self.validate_code(code, "HostUnregister")
     }
 
     unsafe fn copy_h2d_async(
@@ -501,11 +487,10 @@ impl GpuRuntime for DynamicGpuRuntime {
         if code == 0 {
             return Ok(());
         }
-        // SAFETY: `{cuda,hip}GetLastError` takes no pointers and clears only the current thread's
-        // sticky error just produced by `enable_peer_access` (preventing stale errors from
-        // poisoning subsequent PyTorch calls on 704 or host_mapped fallback).
-        let _ = unsafe { (self.symbols.get_last_error)() };
         if code == ERROR_PEER_ACCESS_ALREADY_ENABLED {
+            // SAFETY: `{cuda,hip}GetLastError` clears the benign 704 sticky error so subsequent
+            // PyTorch calls remain unpoisoned.
+            let _ = unsafe { (self.symbols.get_last_error)() };
             return Ok(());
         }
         self.validate_code(code, "DeviceEnablePeerAccess")
@@ -523,7 +508,7 @@ impl GpuRuntime for DynamicGpuRuntime {
         // SAFETY: `&mut raw` is a valid stack out-pointer; runtime allocates `size_bytes` bytes of
         // portable device-mapped pinned host memory (coherent on HIP) or returns a non-zero error.
         let code = unsafe { (self.symbols.host_allocate)(&mut raw, size_bytes, flags) };
-        self.validate_and_clear_code(code, "HostAlloc(Mapped)")?;
+        self.validate_code(code, "HostAlloc(Mapped)")?;
         Ok(raw.cast::<u8>())
     }
 
@@ -531,7 +516,7 @@ impl GpuRuntime for DynamicGpuRuntime {
         // SAFETY: Caller guarantees `pointer` was returned by `allocate_mapped_host` on this runtime,
         // has not already been freed, and has no in-flight GPU reads or writes.
         let code = unsafe { (self.symbols.host_free)(pointer.cast::<c_void>()) };
-        self.validate_and_clear_code(code, "HostFree(Mapped)")
+        self.validate_code(code, "HostFree(Mapped)")
     }
 
     unsafe fn get_mapped_device_pointer(
@@ -550,7 +535,7 @@ impl GpuRuntime for DynamicGpuRuntime {
                 0,
             )
         };
-        self.validate_and_clear_code(code, "HostGetDevicePointer")?;
+        self.validate_code(code, "HostGetDevicePointer")?;
         Ok(device_pointer as usize)
     }
 }

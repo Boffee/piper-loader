@@ -107,14 +107,14 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
             .read_cpu_ranges(
                 &mut buf,
                 &[
-                    CpuReadRange {
-                        id: b0,
+                    EntrySpan {
+                        entry_id: b0,
                         source_offset: 0,
                         destination_offset: 0,
                         size_bytes: SZ,
                     },
-                    CpuReadRange {
-                        id: b1,
+                    EntrySpan {
+                        entry_id: b1,
                         source_offset: 0,
                         destination_offset: SZ,
                         size_bytes: SZ,
@@ -151,14 +151,14 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
             .read_cpu_ranges(
                 &mut buf,
                 &[
-                    CpuReadRange {
-                        id: w0,
+                    EntrySpan {
+                        entry_id: w0,
                         source_offset: 0,
                         destination_offset: 0,
                         size_bytes: 2 * SZ,
                     },
-                    CpuReadRange {
-                        id: w1,
+                    EntrySpan {
+                        entry_id: w1,
                         source_offset: 0,
                         destination_offset: 2 * SZ,
                         size_bytes: 2 * SZ,
@@ -201,8 +201,8 @@ fn reserve_pinned_accounts_for_active_models_avoids_tail_slivers_and_handles_ove
         store
             .read_cpu_ranges(
                 &mut buf,
-                &[CpuReadRange {
-                    id: w_big,
+                &[EntrySpan {
+                    entry_id: w_big,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: 3 * SZ,
@@ -253,8 +253,8 @@ fn reserve_pinned_fragmented_slab_and_zero_budget_decay_bypass() {
         store
             .read_cpu_ranges(
                 &mut buf,
-                &[CpuReadRange {
-                    id: w8,
+                &[EntrySpan {
+                    entry_id: w8,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: 2 * SZ,
@@ -333,8 +333,8 @@ fn reserve_pinned_reclaims_unusable_empty_slabs() {
         store
             .read_cpu_ranges(
                 &mut buf,
-                &[CpuReadRange {
-                    id: big,
+                &[EntrySpan {
+                    entry_id: big,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: 3 * SZ,
@@ -421,8 +421,8 @@ fn reserve_pinned_reclaims_cooled_slabs_respecting_active_and_inflight() {
         store
             .read_cpu_ranges(
                 &mut buf,
-                &[CpuReadRange {
-                    id: model_b,
+                &[EntrySpan {
+                    entry_id: model_b,
                     source_offset: 0,
                     destination_offset: 0,
                     size_bytes: 3 * SZ,
@@ -693,7 +693,7 @@ fn host_state_map_put_batch_duplicates_oom_rollback_and_sub_slab_reservation() {
     // Empty slab 0 completely and leave 1 entry each in slabs 1 and 2, then delete in one call.
     map_compact.delete(&[0, 1, 2, 4]);
     assert_eq!(map_compact.num_entries(), 2);
-    assert_eq!(map_compact.num_live_slabs(), 1);
+    assert_eq!(map_compact.num_live_chunks(), 1);
     assert_eq!(map_compact.pageable_ram_bytes(), 4096);
     let mut out = vec![0u8; 4096];
     assert_eq!(
@@ -718,7 +718,7 @@ fn host_state_map_uses_full_page_rounded_slab_capacity_and_defers_leased_delete(
             .unwrap();
     }
     assert_eq!(map.num_entries(), 64);
-    assert_eq!(map.num_live_slabs(), 1);
+    assert_eq!(map.num_live_chunks(), 1);
     assert_eq!(map.pinned_ram_bytes(), 4096);
     let mut check = vec![0u8; 64];
     for i in 0..64usize {
@@ -732,27 +732,200 @@ fn host_state_map_uses_full_page_rounded_slab_capacity_and_defers_leased_delete(
     //    on that slab drop to zero (preventing overlapping D2H reuse during an active read lease).
     let map_leased = HostStateMap::new(None, 4, 4096, Some(0), Some(8192)).unwrap();
     map_leased.put_bytes(0, &[0x11u8; 4096], true).unwrap();
-    let slab_idx = map_leased.acquire_first_slab_lease_for_test().unwrap() as usize;
+    let chunk_idx = map_leased.acquire_first_chunk_lease_for_test().unwrap() as usize;
     map_leased.delete(&[0]);
     assert_eq!(map_leased.num_entries(), 0);
-    {
-        let inner = map_leased.lock_inner();
-        let slab = inner.slabs[slab_idx].as_ref().expect("leased slab kept");
-        assert_eq!(
-            slab.free_count(),
-            0,
-            "deleted slot must stay unavailable while slab has active_leases > 0"
-        );
-    }
-    {
-        let mut inner = map_leased.lock_inner();
-        let slab = inner.slabs[slab_idx].as_mut().expect("leased slab kept");
-        slab.release_lease();
-        assert_eq!(
-            slab.free_count(),
-            1,
-            "deferred free slot must recycle once active_leases drops to 0"
-        );
-    }
+    assert_eq!(
+        map_leased.get_chunk_free_count_for_test(chunk_idx),
+        Some(0),
+        "deleted slot must stay unavailable while chunk has active_leases > 0"
+    );
+    map_leased.release_chunk_lease_for_test(chunk_idx);
+    assert_eq!(
+        map_leased.get_chunk_free_count_for_test(chunk_idx),
+        Some(1),
+        "deferred free slot must recycle once active_leases drops to 0"
+    );
     map_leased.clear();
+}
+
+#[test]
+fn host_state_map_chunk_migration_is_o_capacity_on_large_max_entries() {
+    use crate::host_store::HostStateMap;
+
+    let max_entries = if cfg!(miri) { 256 } else { 1_000_000 };
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let rt: Arc<dyn GpuRuntime> = gpu;
+    let map = HostStateMap::new(
+        Some(rt),
+        max_entries,
+        4096,
+        Some(16 * 4096),
+        Some(16 * 4096),
+    )
+    .unwrap();
+
+    let high_ids = [0usize, max_entries / 2, max_entries - 2, max_entries - 1];
+    let mut payload = Vec::with_capacity(4 * 4096);
+    for (idx, _) in high_ids.iter().enumerate() {
+        payload.extend(std::iter::repeat_n((idx as u8) + 0x41, 4096));
+    }
+    map.put_batch(&high_ids, &payload, false).unwrap();
+
+    #[cfg(not(miri))]
+    let start = std::time::Instant::now();
+    let rounds = if cfg!(miri) { 2 } else { 20 };
+    for _ in 0..rounds {
+        map.release_pinned();
+        assert_eq!(map.pinned_ram_bytes(), 0);
+        assert_eq!(map.num_entries(), 4);
+        map.reserve_pinned(8);
+        assert_eq!(map.pageable_ram_bytes(), 0);
+        assert_eq!(map.num_entries(), 4);
+    }
+    #[cfg(not(miri))]
+    let elapsed = start.elapsed();
+
+    let mut out = vec![0u8; 4 * 4096];
+    assert_eq!(
+        map.read_batch_into(&high_ids, &mut out).unwrap(),
+        vec![true; 4]
+    );
+    assert_eq!(out, payload);
+
+    #[cfg(not(miri))]
+    assert!(
+        elapsed.as_millis() < 500,
+        "O(capacity) migration took {elapsed:?} for max_entries={max_entries}"
+    );
+}
+
+#[test]
+fn host_state_map_read_batch_into_raw_accepts_uninit_and_validates_first() {
+    use std::mem::MaybeUninit;
+
+    use crate::host_store::HostStateMap;
+
+    let map = HostStateMap::new(None, 8, 64, Some(0), Some(4096)).unwrap();
+    let v1 = vec![0x31u8; 64];
+    let v4 = vec![0x44u8; 64];
+    map.put_bytes(1, &v1, true).unwrap();
+    map.put_bytes(4, &v4, true).unwrap();
+
+    // 1. Uninitialized destination (`MaybeUninit<u8>`): present slots are populated without
+    //    materializing `&mut [u8]` over caller memory; absent slots stay untouched.
+    let mut uninit: [MaybeUninit<u8>; 192] = [MaybeUninit::uninit(); 192];
+    // SAFETY: `uninit` is exclusively writable for 192 bytes (`3 * 64`).
+    let present = unsafe {
+        map.read_batch_into_raw(&[1, 2, 4], uninit.as_mut_ptr().cast::<u8>(), uninit.len())
+            .unwrap()
+    };
+    assert_eq!(present, vec![true, false, true]);
+    // SAFETY: Slots 0 (`[0..64)`) and 2 (`[128..192)`) were written by `read_batch_into_raw`.
+    unsafe {
+        let s0: Vec<u8> = uninit[0..64].iter().map(|b| b.assume_init()).collect();
+        let s2: Vec<u8> = uninit[128..192].iter().map(|b| b.assume_init()).collect();
+        assert_eq!(s0, v1);
+        assert_eq!(s2, v4);
+    }
+
+    // 2. Out-of-range entry_id and wrong destination byte length fail before touching memory.
+    let mut sentinel = vec![0xC3u8; 128];
+    // SAFETY: `sentinel` is a live writable 128-byte buffer.
+    let err_oob =
+        unsafe { map.read_batch_into_raw(&[1, 99], sentinel.as_mut_ptr(), sentinel.len()) };
+    assert!(matches!(err_oob, Err(LoaderError::InvalidArgument(_))));
+    // SAFETY: `sentinel` is a live writable 128-byte buffer.
+    let err_len = unsafe { map.read_batch_into_raw(&[1], sentinel.as_mut_ptr(), sentinel.len()) };
+    assert!(matches!(err_len, Err(LoaderError::InvalidArgument(_))));
+    assert!(sentinel.iter().all(|&b| b == 0xC3));
+}
+
+#[test]
+fn host_state_map_concurrent_put_delete_and_exchange_clear_epoch() {
+    use std::thread;
+
+    use crate::host_store::HostStateMap;
+    use crate::host_store::state_map::{
+        PendingStateExchange, StateBounceBuffer, StateExchangeScratch,
+    };
+
+    // 1. Concurrent `stage_exchange` + `clear()` + `commit_exchange` skips stale `bounce_evicts`.
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let rt: Arc<dyn GpuRuntime> = gpu;
+    let map = Arc::new(HostStateMap::new(Some(rt), 8, 64, Some(0), Some(4096)).unwrap());
+    let old_val = vec![0xAAu8; 64];
+    let new_val = vec![0xBBu8; 64];
+    map.put_bytes(1, &old_val, true).unwrap();
+
+    let mut bounce_fetch_buf = vec![0u8; 2 * 64];
+    let mut bounce_evict_buf = vec![0u8; 2 * 64];
+    let bounce_fetch = StateBounceBuffer {
+        host_pointer: bounce_fetch_buf.as_mut_ptr() as usize,
+        device_pointer: 0x1000,
+        stride_bytes: 64,
+        max_entries: 2,
+    };
+    let bounce_evict = StateBounceBuffer {
+        host_pointer: bounce_evict_buf.as_mut_ptr() as usize,
+        device_pointer: 0x2000,
+        stride_bytes: 64,
+        max_entries: 2,
+    };
+    let mut pending = PendingStateExchange::new();
+    let mut scratch = StateExchangeScratch::new();
+    let mut evict_dst = 0u64;
+    map.stage_exchange(
+        1,
+        &[],
+        &[1],
+        bounce_fetch,
+        Some(bounce_evict),
+        &mut pending,
+        &mut scratch,
+        |_, _| {},
+        |_, dst| evict_dst = dst,
+    )
+    .unwrap();
+    assert_eq!(evict_dst, 0x2000);
+    // Simulate GPU writing old_val into bounce slot 0.
+    bounce_evict_buf[..64].copy_from_slice(&old_val);
+
+    // Intervening `clear()` + fresh write to id=1 bumps `clear_epoch`.
+    map.clear();
+    map.put_bytes(1, &new_val, true).unwrap();
+
+    // Committing the pre-clear exchange must NOT overwrite post-clear id=1 with stale bounce bytes.
+    HostStateMap::commit_exchange(&mut pending, Some(bounce_evict)).unwrap();
+    let mut out = vec![0u8; 64];
+    assert!(map.read_bytes_into(1, &mut out).unwrap());
+    assert_eq!(out, new_val);
+
+    // 2. Concurrent `put_batch` + `delete` + `clear` stresses unified chunk-allocation retry loop.
+    let shared = Arc::new(HostStateMap::new(None, 32, 256, Some(0), Some(16 * 1024)).unwrap());
+    let iters = if cfg!(miri) { 8 } else { 200 };
+    let writer = Arc::clone(&shared);
+    let t1 = thread::spawn(move || {
+        let payload = vec![0x5Au8; 4 * 256];
+        for r in 0..iters {
+            let base = (r * 4) % 28;
+            let ids = [base, base + 1, base + 2, base + 3];
+            writer.put_batch(&ids, &payload, true).unwrap();
+        }
+    });
+    let deleter = Arc::clone(&shared);
+    let t2 = thread::spawn(move || {
+        for r in 0..iters {
+            let base = (r * 3) % 28;
+            deleter.delete(&[base, base + 1]);
+            if r % 16 == 15 {
+                deleter.clear();
+            }
+        }
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+    shared.clear();
+    assert_eq!(shared.num_entries(), 0);
+    assert_eq!(shared.pageable_ram_bytes(), 0);
 }

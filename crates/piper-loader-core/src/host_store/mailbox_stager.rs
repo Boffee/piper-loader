@@ -29,19 +29,20 @@ mod wire;
 mod worker;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
+use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use self::wire::{
-    BounceRegion, MAILBOX_MAX_ENTRIES, MAILBOX_MAX_SLABS, MAILBOX_MAX_SLOTS, MAILBOX_MIN_ENTRIES,
+    BounceLayout, MAILBOX_MAX_ENTRIES, MAILBOX_MAX_SLABS, MAILBOX_MAX_SLOTS, MAILBOX_MIN_ENTRIES,
     MAILBOX_MIN_SLOTS, align_up, compute_mailbox_ring_bytes, compute_mailbox_slot_layout,
 };
 use self::worker::{
-    ActiveResources, DONE_SLEEP, MappedBuffers, SPIN_DONE_ITERATIONS, SharedState, TargetKind,
-    WeightSlab, run_worker_loop,
+    ActiveResources, MappedBuffers, SharedState, TargetKind, WeightSlab, WorkerPhase,
+    run_worker_loop,
 };
 use super::ram_cache::RamCache;
 use super::{EntryId, HostStateMap, HostStore};
@@ -63,14 +64,7 @@ pub struct MailboxConfig {
     pub enable_evict: bool,
 }
 
-/// One contiguous byte span within a registered `HostStore` weight entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WeightSpan {
-    pub entry_id: EntryId,
-    pub source_offset: usize,
-    pub destination_offset: usize,
-    pub size_bytes: usize,
-}
+use super::entry::EntrySpan;
 
 /// Per-slab item specification for [`MailboxTargetSpec::WeightSlabs`].
 pub enum WeightSlabSpec {
@@ -83,7 +77,7 @@ pub enum WeightSlabSpec {
     /// per item (`offload_blocks` / adapters); uncovered bytes inside `[0..slot_bytes)` are zero-filled.
     Spans {
         slot_bytes: usize,
-        entry_spans: Vec<Vec<WeightSpan>>,
+        entry_spans: Vec<Vec<EntrySpan>>,
     },
 }
 
@@ -140,7 +134,7 @@ fn build_weight_slab(
                     )));
                 }
                 if entry_bytes > 0 {
-                    spans.push(WeightSpan {
+                    spans.push(EntrySpan {
                         entry_id,
                         source_offset: 0,
                         destination_offset: 0,
@@ -203,7 +197,7 @@ fn build_weight_slab(
         }
     }
     Ok(WeightSlab {
-        slot_bytes,
+        entry_bytes: slot_bytes,
         spans,
         entry_offsets,
     })
@@ -295,20 +289,20 @@ impl MailboxStager {
         let ring_device_pointer = ring_buffer.get_device_pointer(device)? as u64;
         let ring_host_pointer = ring_buffer.host_pointer();
 
-        let (bounce_fetch_buffer, bounce_fetch) = BounceRegion::allocate(
+        let (bounce_fetch_buffer, bounce_fetch) = BounceLayout::allocate(
             &runtime,
             device,
             &config.max_slab_bytes,
             config.max_bounce_entries,
         )?;
         let (bounce_evict_buffer, bounce_evict) = if config.enable_evict {
-            let (buffer, region) = BounceRegion::allocate(
+            let (buffer, layout) = BounceLayout::allocate(
                 &runtime,
                 device,
                 &config.max_slab_bytes,
                 config.max_bounce_entries,
             )?;
-            (Some(buffer), Some(region))
+            (Some(buffer), Some(layout))
         } else {
             (None, None)
         };
@@ -335,11 +329,12 @@ impl MailboxStager {
             active: Mutex::new(Some(ActiveResources {
                 worker: None,
                 buffers,
-                targets: Vec::new(),
+                targets: Arc::from([]),
             })),
-            abort: AtomicBool::new(false),
-            stop: AtomicBool::new(false),
-            synchronize_failed: AtomicBool::new(false),
+            phase: AtomicU8::new(WorkerPhase::Running as u8),
+            lifecycle_lock: Mutex::new(()),
+            lifecycle_cv: Condvar::new(),
+            drain_waiters: AtomicUsize::new(0),
             completed_sequence: AtomicI64::new(0),
             latched_error: OnceLock::new(),
         });
@@ -419,23 +414,41 @@ impl MailboxStager {
                     .read_request_sequence(),
             );
         }
-        let mut spins: u32 = 0;
-        while self.shared.completed_sequence.load(Ordering::Acquire) < max_request {
-            // SAFETY: `_buffers_keep` keeps the ring buffer live for the full duration of `drain()`.
-            if unsafe { self.shared.record_gpu_fault_if_set() }
-                || self.shared.abort.load(Ordering::Acquire)
-                || self.shared.stop.load(Ordering::Acquire)
-            {
-                break;
+        if self.shared.completed_sequence.load(Ordering::Acquire) < max_request {
+            struct DrainWaiterGuard<'a>(&'a AtomicUsize);
+            impl Drop for DrainWaiterGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
             }
-            if spins < SPIN_DONE_ITERATIONS {
-                spins += 1;
-                std::hint::spin_loop();
-            } else {
-                thread::sleep(DONE_SLEEP);
+            self.shared.drain_waiters.fetch_add(1, Ordering::SeqCst);
+            let _waiter = DrainWaiterGuard(&self.shared.drain_waiters);
+            let mut lock = self.shared.lifecycle_lock.lock();
+            while self.shared.completed_sequence.load(Ordering::SeqCst) < max_request {
+                // SAFETY: `_buffers_keep` keeps the ring buffer live for the duration of `drain()`.
+                // Read raw fault word without calling `record_gpu_fault_if_set()` while holding
+                // `lifecycle_lock` (`record_error` -> `set_phase` acquires `lifecycle_lock`);
+                // `validate_status()` below decodes and latches the fault after unlocking.
+                let has_fault =
+                    unsafe { self.shared.get_fault_atomic() }.load(Ordering::Acquire) != 0;
+                if has_fault
+                    || self.shared.is_stopped()
+                    || self.shared.latched_error.get().is_some()
+                {
+                    break;
+                }
+                self.shared
+                    .lifecycle_cv
+                    .wait_for(&mut lock, Duration::from_millis(1));
             }
         }
-        self.validate_status()
+        self.validate_status()?;
+        if self.shared.completed_sequence.load(Ordering::Acquire) < max_request {
+            return Err(LoaderError::State(
+                "MailboxStager closed before drain completed".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Register a target under a fresh monotonic positive `tag` (`1, 2, ...`).
@@ -546,9 +559,19 @@ impl MailboxStager {
         let Some(active) = guard.as_mut().filter(|_| !self.is_closed()) else {
             return Err(LoaderError::State("MailboxStager is closed".into()));
         };
+        if let Some(existing_index) = active
+            .targets
+            .iter()
+            .position(|existing| existing.is_same_target(&kind))
+        {
+            return Ok((existing_index + 1) as i32);
+        }
         let tag = i32::try_from(active.targets.len() + 1)
             .map_err(|_| LoaderError::State("MailboxStager tag counter overflow".into()))?;
-        active.targets.push(Arc::new(kind));
+        let mut next = Vec::with_capacity(active.targets.len() + 1);
+        next.extend(active.targets.iter().cloned());
+        next.push(Arc::new(kind));
+        active.targets = Arc::from(next);
         Ok(tag)
     }
 
@@ -576,7 +599,7 @@ impl MailboxStager {
 
     fn close_once(&self) -> std::result::Result<(), String> {
         self.closed.store(true, Ordering::Release);
-        self.shared.abort.store(true, Ordering::Release);
+        self.shared.set_phase(WorkerPhase::Aborting);
 
         let synchronize_result = catch_unwind(AssertUnwindSafe(|| {
             self.runtime.synchronize_device(self.device_id)
@@ -591,13 +614,12 @@ impl MailboxStager {
                 "synchronize_device panicked during close: {detail}"
             )))
         });
-        if synchronize_result.is_err() {
-            self.shared
-                .synchronize_failed
-                .store(true, Ordering::Release);
-        }
-
-        self.shared.stop.store(true, Ordering::Release);
+        let stop_phase = if synchronize_result.is_err() {
+            WorkerPhase::StoppedLeaked
+        } else {
+            WorkerPhase::StoppedClean
+        };
+        self.shared.set_phase(stop_phase);
         let worker = self
             .shared
             .active

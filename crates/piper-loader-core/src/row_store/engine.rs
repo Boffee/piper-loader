@@ -25,12 +25,33 @@ const _: () = assert!(
 );
 
 #[derive(Debug, Clone)]
-pub(super) struct ShardEntry {
+pub(super) struct ShardRange {
     start_row: u64,
     end_row: u64,
     file_index: u32,
     base_offset: u64,
     row_stride_bytes: u64,
+}
+
+/// Byte extent per row to zero-pad and duplicate-copy: exact `row_bytes` for tight gathers,
+/// or 16B-aligned (clamped to `row_stride`) for strided GPU bounce layouts (`vec16` alignment).
+#[inline]
+const fn aligned_row_copy_bytes(row_bytes: usize, row_stride: usize) -> usize {
+    if row_stride <= row_bytes {
+        row_bytes
+    } else {
+        match row_bytes.checked_add(15) {
+            Some(rounded) => {
+                let aligned = rounded & !15;
+                if aligned < row_stride {
+                    aligned
+                } else {
+                    row_stride
+                }
+            }
+            None => row_stride,
+        }
+    }
 }
 
 fn with_deduplicated<R>(
@@ -93,7 +114,7 @@ fn with_deduplicated<R>(
 pub(super) struct FieldSpec {
     pub(super) row_bytes: usize,
     pub(super) cache_offset: usize,
-    pub(super) shards: Vec<ShardEntry>,
+    pub(super) shards: Vec<ShardRange>,
 }
 
 impl FieldSpec {
@@ -151,6 +172,7 @@ impl TableSpec {
         row_id: u64,
         destination_position: usize,
         field_destination_offsets: &[usize],
+        field_row_strides: &[usize],
         misses: &mut Vec<ReadSpan>,
     ) -> Result<()> {
         misses
@@ -161,9 +183,10 @@ impl TableSpec {
             misses.push(ReadSpan {
                 file_index,
                 offset,
+                destination_index: 0,
                 size_bytes: field.row_bytes,
                 destination_offset: field_destination_offsets[field_index]
-                    + destination_position * field.row_bytes,
+                    + destination_position * field_row_strides[field_index],
             });
         }
         Ok(())
@@ -251,6 +274,7 @@ impl TableGatherEngine {
         unique_rows: &[(u64, usize)],
         destination: &mut [u8],
         field_destination_offsets: &[usize],
+        field_row_strides: &[usize],
     ) -> Result<ProbeMisses> {
         let num_fields = tables[0].fields.len();
         let cache_group = tables[0].cache_group;
@@ -272,11 +296,17 @@ impl TableGatherEngine {
             for (table_position, &table) in tables.iter().enumerate() {
                 for field_index in 0..num_fields {
                     table_offsets[field_index] = field_destination_offsets[field_index]
-                        + table_position * num_indices * table.fields[field_index].row_bytes;
+                        + table_position * num_indices * field_row_strides[field_index];
                 }
                 let offsets = &table_offsets[..num_fields];
                 for &(row_id, destination_position) in unique_rows {
-                    table.push_row_misses(row_id, destination_position, offsets, &mut spans)?;
+                    table.push_row_misses(
+                        row_id,
+                        destination_position,
+                        offsets,
+                        field_row_strides,
+                        &mut spans,
+                    )?;
                 }
             }
             return Ok(ProbeMisses {
@@ -291,15 +321,15 @@ impl TableGatherEngine {
         for (table_position, &table) in tables.iter().enumerate() {
             for field_index in 0..num_fields {
                 table_offsets[field_index] = field_destination_offsets[field_index]
-                    + table_position * num_indices * table.fields[field_index].row_bytes;
+                    + table_position * num_indices * field_row_strides[field_index];
             }
             let offsets = &table_offsets[..num_fields];
             for &(row_id, destination_position) in unique_rows {
                 let key = table.cache_base_row + row_id;
                 if let Some(cached) = cache.get_slice(key) {
                     for (field_index, field) in table.fields.iter().enumerate() {
-                        let destination_offset =
-                            offsets[field_index] + destination_position * field.row_bytes;
+                        let destination_offset = offsets[field_index]
+                            + destination_position * field_row_strides[field_index];
                         let source_offset = field.cache_offset;
                         destination[destination_offset..destination_offset + field.row_bytes]
                             .copy_from_slice(
@@ -315,7 +345,13 @@ impl TableGatherEngine {
                         row_id,
                         destination_position,
                     });
-                    table.push_row_misses(row_id, destination_position, offsets, &mut spans)?;
+                    table.push_row_misses(
+                        row_id,
+                        destination_position,
+                        offsets,
+                        field_row_strides,
+                        &mut spans,
+                    )?;
                 }
             }
         }
@@ -326,14 +362,14 @@ impl TableGatherEngine {
         })
     }
 
-    pub(super) fn gather_resolved_tables_packed(
-        &self,
-        tables: &[&TableSpec],
-        indices: &[u64],
-        destination: &mut [u8],
+    pub(super) fn validate_gather_destination_layout(
+        first: &TableSpec,
+        num_tables: usize,
+        num_indices: usize,
+        destination_bytes: usize,
         field_destination_offsets: &[usize],
+        field_row_strides: &[usize],
     ) -> Result<()> {
-        let first = tables[0];
         if field_destination_offsets.len() != first.fields.len() {
             return Err(LoaderError::InvalidArgument(format!(
                 "field_destination_offsets length {} != expected {}",
@@ -341,25 +377,37 @@ impl TableGatherEngine {
                 first.fields.len()
             )));
         }
+        if field_row_strides.len() != first.fields.len() {
+            return Err(LoaderError::InvalidArgument(format!(
+                "field_row_strides length {} != expected {}",
+                field_row_strides.len(),
+                first.fields.len()
+            )));
+        }
 
-        let total_rows_out = tables
-            .len()
-            .checked_mul(indices.len())
+        let total_rows_out = num_tables
+            .checked_mul(num_indices)
             .ok_or_else(|| LoaderError::InvalidArgument("gather output size overflowed".into()))?;
         let mut spans = [(0usize, 0usize); MAX_FIELDS];
         let mut num_spans = 0usize;
         for (field_index, field) in first.fields.iter().enumerate() {
-            let need = total_rows_out.checked_mul(field.row_bytes).ok_or_else(|| {
+            let row_stride = field_row_strides[field_index];
+            if row_stride < field.row_bytes {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "field {field_index} row_stride ({row_stride}) < row_bytes ({})",
+                    field.row_bytes
+                )));
+            }
+            let need = total_rows_out.checked_mul(row_stride).ok_or_else(|| {
                 LoaderError::InvalidArgument("gather output size overflowed".into())
             })?;
             let start = field_destination_offsets[field_index];
             let end = start.checked_add(need).ok_or_else(|| {
                 LoaderError::InvalidArgument("gather destination offset overflowed".into())
             })?;
-            if end > destination.len() {
+            if end > destination_bytes {
                 return Err(LoaderError::InvalidArgument(format!(
-                    "field {field_index} destination range [{start}..{end}) exceeds buffer length {}",
-                    destination.len()
+                    "field {field_index} destination range [{start}..{end}) exceeds buffer length {destination_bytes}"
                 )));
             }
             if need > 0 {
@@ -367,7 +415,26 @@ impl TableGatherEngine {
                 num_spans += 1;
             }
         }
-        validate_disjoint_ranges(&mut spans[..num_spans], "row_store_gather")?;
+        validate_disjoint_ranges(&mut spans[..num_spans], "row_store_gather")
+    }
+
+    pub(super) fn gather_resolved_tables_packed(
+        &self,
+        tables: &[&TableSpec],
+        indices: &[u64],
+        destination: &mut [u8],
+        field_destination_offsets: &[usize],
+        field_row_strides: &[usize],
+    ) -> Result<()> {
+        let first = tables[0];
+        Self::validate_gather_destination_layout(
+            first,
+            tables.len(),
+            indices.len(),
+            destination.len(),
+            field_destination_offsets,
+            field_row_strides,
+        )?;
         if indices.is_empty() {
             return Ok(());
         }
@@ -379,6 +446,7 @@ impl TableGatherEngine {
                 unique,
                 destination,
                 field_destination_offsets,
+                field_row_strides,
             )?;
             self.read_table_misses(
                 tables,
@@ -386,19 +454,39 @@ impl TableGatherEngine {
                 probed,
                 destination,
                 field_destination_offsets,
+                field_row_strides,
             )?;
+            // Zero 16B alignment tails on strided rows (e.g. HostMailbox `vec16` bounce slots)
+            // before duplicating so duplicate rows inherit zeroed tails in one copy.
+            for (field_index, field) in first.fields.iter().enumerate() {
+                let row_bytes = field.row_bytes;
+                let row_stride = field_row_strides[field_index];
+                let copy_bytes = aligned_row_copy_bytes(row_bytes, row_stride);
+                if copy_bytes > row_bytes {
+                    let table_stride = indices.len() * row_stride;
+                    for table_position in 0..tables.len() {
+                        let base =
+                            field_destination_offsets[field_index] + table_position * table_stride;
+                        for &(_, destination_position) in unique {
+                            let row_start = base + destination_position * row_stride;
+                            destination[row_start + row_bytes..row_start + copy_bytes].fill(0);
+                        }
+                    }
+                }
+            }
             if !duplicates.is_empty() {
                 for (field_index, field) in first.fields.iter().enumerate() {
-                    let row_bytes = field.row_bytes;
-                    let table_stride = indices.len() * row_bytes;
+                    let row_stride = field_row_strides[field_index];
+                    let copy_bytes = aligned_row_copy_bytes(field.row_bytes, row_stride);
+                    let table_stride = indices.len() * row_stride;
                     for table_position in 0..tables.len() {
                         let base =
                             field_destination_offsets[field_index] + table_position * table_stride;
                         for &(source_position, destination_position) in duplicates {
-                            let source_offset = base + source_position * row_bytes;
+                            let source_offset = base + source_position * row_stride;
                             destination.copy_within(
-                                source_offset..source_offset + row_bytes,
-                                base + destination_position * row_bytes,
+                                source_offset..source_offset + copy_bytes,
+                                base + destination_position * row_stride,
                             );
                         }
                     }
@@ -417,6 +505,7 @@ impl TableGatherEngine {
         probed: ProbeMisses,
         destination: &mut [u8],
         field_destination_offsets: &[usize],
+        field_row_strides: &[usize],
     ) -> Result<()> {
         let mut misses = probed.spans;
         if misses.is_empty() {
@@ -424,8 +513,13 @@ impl TableGatherEngine {
         }
 
         let operations = plan_read_operations(&mut misses, PlanConfig::ROW_STORE)?;
-        self.async_reader
-            .read_operations(&self.files, &operations, &misses, destination)?;
+        // SAFETY: Field destination spans passed `validate_disjoint_ranges`, `unique` positions
+        // are pairwise distinct, `row_stride >= row_bytes`, and `plan_read_operations` preserves
+        // pairwise disjointness across all planned spans.
+        unsafe {
+            self.async_reader
+                .read_operations(&self.files, &operations, &misses, destination)?;
+        }
 
         self.disk_reads
             .fetch_add(probed.num_missed_rows as u64, Ordering::Relaxed);
@@ -446,7 +540,7 @@ impl TableGatherEngine {
                     for (field_index, field) in table.fields.iter().enumerate() {
                         let source_offset = field_destination_offsets[field_index]
                             + (missed.table_position * num_indices + missed.destination_position)
-                                * field.row_bytes;
+                                * field_row_strides[field_index];
                         let destination_offset = field.cache_offset;
                         slot_buffer[destination_offset..destination_offset + field.row_bytes]
                             .copy_from_slice(
@@ -482,34 +576,34 @@ impl TableGatherEngine {
 pub(super) struct ParsedField {
     pub(super) row_bytes: usize,
     pub(super) total_rows: u64,
-    pub(super) shards: Vec<ShardEntry>,
+    pub(super) shards: Vec<ShardRange>,
 }
 
-pub(super) fn parse_field_slice(
-    slice: &FileTensor,
+pub(super) fn parse_field_tensor(
+    tensor: &FileTensor,
     direct_io: bool,
     file_map: &mut HashMap<FileFingerprint, u32>,
     opened_files: &mut Vec<OpenedShardFile>,
 ) -> Result<ParsedField> {
-    if slice.shape.is_empty() {
+    if tensor.shape.is_empty() {
         return Err(LoaderError::InvalidArgument(
-            "slices must have ndim >= 1".into(),
+            "tensors must have ndim >= 1".into(),
         ));
     }
-    let row_bytes = slice.shape[1..]
+    let row_bytes = tensor.shape[1..]
         .iter()
-        .try_fold(slice.dtype.element_bytes(), |accumulator, &dim| {
+        .try_fold(tensor.dtype.element_bytes(), |accumulator, &dim| {
             accumulator.checked_mul(dim)
         })
         .filter(|&bytes| bytes > 0 && bytes <= isize::MAX as usize)
         .ok_or_else(|| LoaderError::InvalidArgument("invalid or overflowing row shape".into()))?;
 
-    let mut shard_entries: Vec<ShardEntry> = Vec::with_capacity(slice.segments.len());
+    let mut shard_ranges: Vec<ShardRange> = Vec::with_capacity(tensor.segments.len());
     let mut total_rows = 0u64;
-    for segment in slice.segments.iter() {
+    for segment in tensor.segments.iter() {
         if !segment.nbytes.is_multiple_of(row_bytes as u64) {
             return Err(LoaderError::InvalidArgument(
-                "slice segments must align to whole dim-0 rows".into(),
+                "tensor segments must align to whole dim-0 rows".into(),
             ));
         }
         let segment_rows = segment.nbytes / (row_bytes as u64);
@@ -517,15 +611,15 @@ pub(super) fn parse_field_slice(
             SliceLayout::Contiguous { offset } => (*offset, row_bytes as u64),
             SliceLayout::Strided2D {
                 offset,
-                chunk_bytes,
+                run_bytes,
                 stride_bytes,
-                num_chunks,
-            } if *chunk_bytes == row_bytes && *num_chunks as u64 == segment_rows => {
+                num_runs,
+            } if *run_bytes == row_bytes && *num_runs as u64 == segment_rows => {
                 (*offset, *stride_bytes)
             }
             _ => {
                 return Err(LoaderError::InvalidArgument(
-                    "slice must be row-contiguous (contiguous or dim-1 strided 2-D)".into(),
+                    "tensor must be row-contiguous (contiguous or dim-1 strided 2-D)".into(),
                 ));
             }
         };
@@ -537,7 +631,7 @@ pub(super) fn parse_field_slice(
                 .ok_or_else(|| LoaderError::InvalidArgument("shard offset overflowed".into()))?;
             if last_offset > segment.fingerprint.size_bytes {
                 return Err(LoaderError::Checkpoint(format!(
-                    "slice end {last_offset} exceeds file length {}",
+                    "tensor end {last_offset} exceeds file length {}",
                     segment.fingerprint.size_bytes
                 )));
             }
@@ -561,7 +655,7 @@ pub(super) fn parse_field_slice(
                 .checked_add(segment_rows)
                 .filter(|&rows| usize::try_from(rows).is_ok())
                 .ok_or_else(|| LoaderError::InvalidArgument("row count overflowed".into()))?;
-            shard_entries.push(ShardEntry {
+            shard_ranges.push(ShardRange {
                 start_row: total_rows,
                 end_row,
                 file_index,
@@ -571,15 +665,15 @@ pub(super) fn parse_field_slice(
             total_rows = end_row;
         }
     }
-    if total_rows != slice.shape[0] as u64 {
+    if total_rows != tensor.shape[0] as u64 {
         return Err(LoaderError::InvalidArgument(format!(
-            "segment row sum ({total_rows}) != slice rows ({})",
-            slice.shape[0]
+            "segment row sum ({total_rows}) != tensor rows ({})",
+            tensor.shape[0]
         )));
     }
     Ok(ParsedField {
         row_bytes,
         total_rows,
-        shards: shard_entries,
+        shards: shard_ranges,
     })
 }

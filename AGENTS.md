@@ -71,8 +71,8 @@ abbreviations (only cross-language universal terms belong in the dictionaries).
 
 - **Terms:**
   - `entry`: logical item in `HostStore` / `StateCache` (`entry_id`, `entry_bytes`)
-  - `slot`: physical VRAM cache spot (`slot_map`, `SlotDirectory`), `HostMailbox` ring slot, or `piper-kernels` `QuantizedWeight` storage field
-  - `buffer`: transfer/staging memory (`BlockBuffer`, `TableBuffer`, `MappedHostBuffer`, `StateBuffer`)
+  - `slot`: physical VRAM cache spot (`slot_map`, `SlotDirectory`), `HostMailbox` ring slot, or `TicketRing` index (never a `QuantizedWeight` storage field)
+  - `buffer`: transfer/staging memory (`raw_buffer`, `TableBuffer`, `MappedHostBuffer`, `StateBuffer`)
   - `chunk`: raw host RAM slab in `HostStore` (`ChunkArena`)
   - `slab`: `HostMailbox` / `RowStore` per-field tensor plane
   - `segment`: sub-tensor transfer piece when streaming a large tensor through `HostMailbox`

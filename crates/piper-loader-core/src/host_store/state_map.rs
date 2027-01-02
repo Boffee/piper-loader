@@ -1,45 +1,58 @@
-//! Standalone RAII-owned slab-pooled exclusive state store (`HostStateMap`) for `StateCache`.
+//! Standalone RAII-owned chunk-pooled exclusive state store (`HostStateMap`) for `StateCache`.
 //!
 //! Owns direct GPU-pinned (`PinnedHostRegion`, UVA zero-copy when supported) and OS pageable
-//! (`AlignedRegion`) fixed-size slabs with independent host budgets—completely decoupled from
+//! (`AlignedRegion`) fixed-size chunks with independent host budgets—completely decoupled from
 //! `HostStore::RamCache` (zero mutex contention with weight streaming).
 //!
 //! Concurrency & Tier-1 lifetime invariants:
-//! - Single lock (`HostStateMap::inner`); all GPU pinning (`allocate_pinned_host`) and slab
-//!   deallocation happen strictly outside `inner.lock()`.
-//! - `MailboxStager` worker threads never call GPU APIs: they only read/write pre-allocated
-//!   pinned slabs (protected by per-slab `active_leases`), allocate OS pageable overflow slabs,
-//!   and drop empty pageable slabs.
-//! - Leak-over-UAF: `StateSlab::drop` leaks backing memory if `active_leases > 0`, so even a
-//!   failed GPU `synchronize_device()` followed by `clear()` or `Drop` never unmaps live DMA.
+//! - Single private lock (`HostStateMap::inner`); all GPU pinning (`allocate_pinned_host`) and
+//!   chunk deallocation happen strictly outside `inner.lock()`.
+//! - `StateMapInner`, `StateChunk`, and `SlotLocation` are private to `state_map`; worker
+//!   exchanges go through `stage_exchange` / `commit_exchange` / `abort_exchange`.
+//! - Leak-over-UAF: `StateChunk::drop` leaks backing memory if `active_leases > 0` or
+//!   `in_flight_writes > 0`.
 
-mod slab;
+mod chunk;
+mod exchange;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 
-use self::slab::{
-    SlabMemory, allocate_halving, compact_tier_locked, max_slots_in_budget,
-    move_slab_entries_to_tier,
+use self::chunk::{
+    ChunkMemory, SlotLocation, StateChunk, StateMapInner, allocate_halving, compact_tier_locked,
+    max_slots_in_budget, move_chunk_entries_to_tier,
 };
-pub(in crate::host_store) use self::slab::{SlotLocation, StateMapInner, StateSlab};
+pub(in crate::host_store) use self::exchange::{
+    PendingStateExchange, StateBounceBuffer, StateExchangeScratch,
+};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::GpuRuntime;
 use crate::host_memory::{AlignedRegion, checked_align_span, resolve_default_ram_budgets};
 
-/// 2 MiB target slab matches Linux THP alignment while keeping compaction overhead small.
-const TARGET_STATE_SLAB_BYTES: usize = 2 * 1024 * 1024;
+/// Outcome of one locked write attempt inside [`HostStateMap::run_with_chunk_allocation`].
+pub(super) enum WriteStep<T> {
+    Done(T),
+    NeedSlots {
+        primary_need: usize,
+        primary_budget: usize,
+        secondary_free: usize,
+        secondary_budget: usize,
+    },
+}
 
-/// Standalone RAII-owned slab-pooled exclusive mapping `entry_id -> (slab, slot)` for `StateCache`.
+/// 2 MiB target chunk matches Linux THP alignment while keeping compaction overhead small.
+const TARGET_STATE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Standalone RAII-owned chunk-pooled exclusive mapping `entry_id -> (chunk, slot)` for `StateCache`.
 pub struct HostStateMap {
     runtime: Option<Arc<dyn GpuRuntime>>,
     pub(in crate::host_store) max_entries: usize,
     pub(in crate::host_store) entry_bytes: usize,
     max_pinned_bytes: usize,
     max_pageable_bytes: usize,
-    target_slab_slots: usize,
+    target_chunk_slots: usize,
     inner: Mutex<StateMapInner>,
 }
 
@@ -83,13 +96,9 @@ impl HostStateMap {
             entry_bytes,
             max_pinned_bytes: resolved_max_pinned,
             max_pageable_bytes: max_pageable_bytes.unwrap_or(usize::MAX),
-            target_slab_slots: (TARGET_STATE_SLAB_BYTES / entry_bytes).clamp(1, max_entries),
+            target_chunk_slots: (TARGET_STATE_CHUNK_BYTES / entry_bytes).clamp(1, max_entries),
             inner: Mutex::new(StateMapInner::new(max_entries)),
         })
-    }
-
-    pub(in crate::host_store) fn lock_inner(&self) -> MutexGuard<'_, StateMapInner> {
-        self.inner.lock()
     }
 
     pub(in crate::host_store) fn runtime(&self) -> Option<&Arc<dyn GpuRuntime>> {
@@ -138,39 +147,60 @@ impl HostStateMap {
     }
 
     #[cfg(test)]
-    pub(in crate::host_store) fn num_live_slabs(&self) -> usize {
-        self.inner.lock().slabs.iter().flatten().count()
+    pub(in crate::host_store) fn num_live_chunks(&self) -> usize {
+        self.inner.lock().chunks.iter().flatten().count()
     }
 
     #[cfg(test)]
     pub(in crate::host_store) fn total_in_flight_writes(&self) -> usize {
         self.inner
             .lock()
-            .slabs
+            .chunks
             .iter()
             .flatten()
-            .map(StateSlab::in_flight_writes)
+            .map(StateChunk::in_flight_writes)
             .sum()
     }
 
     #[cfg(test)]
-    pub(in crate::host_store) fn acquire_first_slab_lease_for_test(&self) -> Option<u32> {
+    pub(in crate::host_store) fn acquire_first_chunk_lease_for_test(&self) -> Option<u32> {
         let mut inner = self.inner.lock();
-        inner.slabs.iter_mut().enumerate().find_map(|(idx, slot)| {
-            slot.as_mut().map(|slab| {
-                slab.acquire_lease();
+        inner.chunks.iter_mut().enumerate().find_map(|(idx, slot)| {
+            slot.as_mut().map(|chunk| {
+                chunk.acquire_lease();
                 idx as u32
             })
         })
     }
 
-    /// Allocate up to `want_slots` of pinned or pageable slabs strictly outside `inner.lock()`.
-    fn allocate_slabs_outside_lock(
+    #[cfg(test)]
+    pub(in crate::host_store) fn release_chunk_lease_for_test(&self, chunk_index: usize) {
+        let mut inner = self.inner.lock();
+        if let Some(chunk) = inner.chunks.get_mut(chunk_index).and_then(Option::as_mut) {
+            chunk.release_lease();
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::host_store) fn get_chunk_free_count_for_test(
+        &self,
+        chunk_index: usize,
+    ) -> Option<usize> {
+        let inner = self.inner.lock();
+        inner
+            .chunks
+            .get(chunk_index)
+            .and_then(Option::as_ref)
+            .map(StateChunk::free_count)
+    }
+
+    /// Allocate up to `want_slots` of pinned or pageable chunks.
+    pub(self) fn allocate_chunks_outside_lock(
         &self,
         pinned: bool,
         mut want_slots: usize,
         mut remaining_budget: usize,
-    ) -> (Vec<StateSlab>, usize) {
+    ) -> (Vec<StateChunk>, usize) {
         if want_slots == 0 || (pinned && self.runtime.is_none()) {
             return (Vec::new(), 0);
         }
@@ -181,25 +211,25 @@ impl HostStateMap {
             if max_fit == 0 {
                 break;
             }
-            let target = want_slots.min(self.target_slab_slots).min(max_fit);
+            let target = want_slots.min(self.target_chunk_slots).min(max_fit);
             let step = if pinned {
                 let runtime = self.runtime.as_ref().expect("checked runtime");
                 allocate_halving(target, self.entry_bytes, |bytes| {
                     Arc::clone(runtime)
                         .allocate_pinned_host(bytes)
-                        .map(SlabMemory::Pinned)
+                        .map(ChunkMemory::Pinned)
                 })
             } else {
                 allocate_halving(target, self.entry_bytes, |bytes| {
-                    AlignedRegion::allocate(bytes).map(SlabMemory::Pageable)
+                    AlignedRegion::allocate(bytes).map(ChunkMemory::Pageable)
                 })
             };
             match step {
                 Ok((_, memory)) => {
-                    let slab = StateSlab::new(memory, self.entry_bytes, self.max_entries);
-                    let actual_slots = slab.capacity as usize;
-                    remaining_budget = remaining_budget.saturating_sub(slab.allocated_bytes());
-                    allocated.push(slab);
+                    let chunk = StateChunk::new(memory, self.entry_bytes, self.max_entries);
+                    let actual_slots = chunk.capacity as usize;
+                    remaining_budget = remaining_budget.saturating_sub(chunk.allocated_bytes());
+                    allocated.push(chunk);
                     total_slots += actual_slots;
                     want_slots = want_slots.saturating_sub(actual_slots);
                 }
@@ -209,38 +239,38 @@ impl HostStateMap {
         (allocated, total_slots)
     }
 
-    fn install_slabs_locked(
+    pub(self) fn install_chunks_locked(
         &self,
         inner: &mut StateMapInner,
-        slabs: Vec<StateSlab>,
-    ) -> Vec<StateSlab> {
+        chunks: Vec<StateChunk>,
+    ) -> Vec<StateChunk> {
         let mut rejected = Vec::new();
-        for slab in slabs {
-            let bytes = slab.allocated_bytes();
-            let (used, limit) = if slab.is_pinned() {
+        for chunk in chunks {
+            let bytes = chunk.allocated_bytes();
+            let (used, limit) = if chunk.is_pinned() {
                 (inner.pinned_allocated_bytes, self.max_pinned_bytes)
             } else {
                 (inner.pageable_allocated_bytes, self.max_pageable_bytes)
             };
             if used.checked_add(bytes).is_some_and(|total| total <= limit) {
-                inner.insert_slab(slab);
+                inner.insert_chunk(chunk);
             } else {
-                rejected.push(slab);
+                rejected.push(chunk);
             }
         }
         rejected
     }
 
-    /// Pre-reserve mapped pinned slabs for up to `num_entries` (clamped by `max_entries` and
-    /// `max_pinned_bytes`) and promote any existing pageable entries into pinned slabs.
-    /// Pass `0` to clear the reservation and trim empty pinned slabs.
+    /// Pre-reserve mapped pinned chunks for up to `num_entries` (clamped by `max_entries` and
+    /// `max_pinned_bytes`) and promote any existing pageable entries into pinned chunks.
+    /// Pass `0` to clear the reservation and trim empty pinned chunks.
     pub fn reserve_pinned(&self, num_entries: usize) {
         let clamped = num_entries.min(self.max_entries);
         if clamped == 0 {
             let retired = {
                 let mut inner = self.inner.lock();
                 inner.reserved_entries = 0;
-                inner.take_empty_slabs(true)
+                inner.take_empty_chunks(true)
             };
             drop(retired);
             return;
@@ -249,11 +279,11 @@ impl HostStateMap {
             let mut inner = self.inner.lock();
             inner.reserved_entries = clamped;
             let existing_pinned_slots: usize = inner
-                .slabs
+                .chunks
                 .iter()
                 .flatten()
-                .filter(|s| s.is_pinned())
-                .map(|s| s.capacity as usize)
+                .filter(|chunk| chunk.is_pinned())
+                .map(|chunk| chunk.capacity as usize)
                 .sum();
             (
                 clamped.saturating_sub(existing_pinned_slots),
@@ -262,23 +292,21 @@ impl HostStateMap {
             )
         };
 
-        let (fresh, _) = self.allocate_slabs_outside_lock(true, want_slots, remaining_budget);
+        let (fresh, _) = self.allocate_chunks_outside_lock(true, want_slots, remaining_budget);
         let retired = {
             let mut inner = self.inner.lock();
             let mut retired = if inner.reserved_entries > 0 {
-                let rejected = self.install_slabs_locked(&mut inner, fresh);
-                for src_idx in 0..inner.slabs.len() {
-                    if inner.slabs[src_idx]
-                        .as_ref()
-                        .is_some_and(|s| !s.is_pinned() && s.live_count > 0 && s.is_idle())
-                        && !move_slab_entries_to_tier(
-                            &mut inner,
-                            src_idx,
-                            true,
-                            false,
-                            self.entry_bytes,
-                        )
-                    {
+                let rejected = self.install_chunks_locked(&mut inner, fresh);
+                for src_idx in 0..inner.chunks.len() {
+                    if inner.chunks[src_idx].as_ref().is_some_and(|chunk| {
+                        !chunk.is_pinned() && chunk.live_count > 0 && chunk.is_idle()
+                    }) && !move_chunk_entries_to_tier(
+                        &mut inner,
+                        src_idx,
+                        true,
+                        false,
+                        self.entry_bytes,
+                    ) {
                         break;
                     }
                 }
@@ -288,25 +316,25 @@ impl HostStateMap {
                 fresh
             };
             compact_tier_locked(&mut inner, true, self.entry_bytes);
-            retired.extend(inner.take_empty_slabs(true));
+            retired.extend(inner.take_empty_chunks(true));
             retired
         };
         drop(retired);
     }
 
-    /// Clear pinned reservation, move live pinned slabs into pageable RAM (best-effort within
-    /// `max_pageable_bytes`, never dropping live state), and unpin all emptied pinned slabs.
+    /// Clear pinned reservation, move live pinned chunks into pageable RAM (best-effort within
+    /// `max_pageable_bytes`, never dropping live state), and unpin all emptied pinned chunks.
     pub fn release_pinned(&self) {
         let (retired_empty, need_pageable, remaining_pageable) = {
             let mut inner = self.inner.lock();
             inner.reserved_entries = 0;
-            let retired_empty = inner.take_empty_slabs(true);
+            let retired_empty = inner.take_empty_chunks(true);
             let pinned_live: usize = inner
-                .slabs
+                .chunks
                 .iter()
                 .flatten()
-                .filter(|s| s.is_pinned() && s.is_idle())
-                .map(|s| s.live_count as usize)
+                .filter(|chunk| chunk.is_pinned() && chunk.is_idle())
+                .map(|chunk| chunk.live_count as usize)
                 .sum();
             (
                 retired_empty,
@@ -318,35 +346,34 @@ impl HostStateMap {
         drop(retired_empty);
 
         let (fresh_pageable, _) =
-            self.allocate_slabs_outside_lock(false, need_pageable, remaining_pageable);
+            self.allocate_chunks_outside_lock(false, need_pageable, remaining_pageable);
         let retired = {
             let mut inner = self.inner.lock();
-            let mut retired = self.install_slabs_locked(&mut inner, fresh_pageable);
-            // Pack sparse idle pinned slabs first so any slab emptied by compaction releases
-            // pinned RAM without spending pageable budget.
+            let mut retired = self.install_chunks_locked(&mut inner, fresh_pageable);
             compact_tier_locked(&mut inner, true, self.entry_bytes);
-            let mut pinned_slabs: Vec<(usize, usize)> = inner
-                .slabs
+            let mut pinned_chunks: Vec<(usize, usize)> = inner
+                .chunks
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, maybe_slab)| {
-                    let slab = maybe_slab.as_ref()?;
-                    (slab.is_pinned() && slab.live_count > 0 && slab.is_idle())
-                        .then_some((slab.live_count as usize, idx))
+                .filter_map(|(idx, maybe_chunk)| {
+                    let chunk = maybe_chunk.as_ref()?;
+                    (chunk.is_pinned() && chunk.live_count > 0 && chunk.is_idle())
+                        .then_some((chunk.live_count as usize, idx))
                 })
                 .collect();
-            pinned_slabs.sort_unstable();
+            pinned_chunks.sort_unstable();
             let mut pageable_free = inner.count_idle_free(false);
-            for (live, slab_idx) in pinned_slabs {
+            for (live, chunk_idx) in pinned_chunks {
                 if pageable_free < live {
                     break;
                 }
-                if move_slab_entries_to_tier(&mut inner, slab_idx, false, false, self.entry_bytes) {
+                if move_chunk_entries_to_tier(&mut inner, chunk_idx, false, false, self.entry_bytes)
+                {
                     pageable_free -= live;
                 }
             }
             compact_tier_locked(&mut inner, false, self.entry_bytes);
-            retired.extend(inner.take_empty_slabs(true));
+            retired.extend(inner.take_empty_chunks(true));
             retired
         };
         drop(retired);
@@ -372,8 +399,83 @@ impl HostStateMap {
         Ok(())
     }
 
+    /// Retry loop unifying locked writes with unlocked chunk allocation across `put_batch` and
+    /// `commit_exchange` (immune to concurrent delete/put TOCTOU while never allocating under lock).
+    pub(self) fn run_with_chunk_allocation<T>(
+        &self,
+        primary_pinned: bool,
+        allow_secondary: bool,
+        trim_pinned: bool,
+        mut attempt: impl FnMut(&mut StateMapInner, bool) -> Result<WriteStep<T>>,
+    ) -> Result<T> {
+        let mut fresh = Vec::new();
+        let mut allow_spill = !allow_secondary;
+        loop {
+            let (step, retired) = {
+                let mut inner = self.inner.lock();
+                let mut retired =
+                    self.install_chunks_locked(&mut inner, std::mem::take(&mut fresh));
+                let step = attempt(&mut inner, allow_spill);
+                if !matches!(step, Ok(WriteStep::NeedSlots { .. })) {
+                    retired.extend(inner.take_empty_chunks(trim_pinned));
+                }
+                (step, retired)
+            };
+            drop(retired);
+            match step? {
+                WriteStep::Done(value) => return Ok(value),
+                WriteStep::NeedSlots {
+                    primary_need,
+                    primary_budget,
+                    secondary_free,
+                    secondary_budget,
+                } => {
+                    let mut remaining = primary_need;
+                    let (chunks, got_primary) = self.allocate_chunks_outside_lock(
+                        primary_pinned,
+                        remaining,
+                        primary_budget,
+                    );
+                    fresh.extend(chunks);
+                    remaining = remaining.saturating_sub(got_primary);
+                    if allow_secondary && remaining > secondary_free {
+                        let (chunks, got_secondary) = self.allocate_chunks_outside_lock(
+                            !primary_pinned,
+                            remaining - secondary_free,
+                            secondary_budget,
+                        );
+                        fresh.extend(chunks);
+                        remaining = remaining.saturating_sub(secondary_free + got_secondary);
+                    } else if allow_secondary {
+                        remaining = 0;
+                    }
+                    if remaining > 0 {
+                        drop(fresh);
+                        let (retired_empty, error) = {
+                            let mut inner = self.inner.lock();
+                            let retired_empty = inner.take_empty_chunks(trim_pinned);
+                            let error = LoaderError::Capacity(format!(
+                                "StateCache host RAM capacity exhausted (shortfall={remaining} entries of {}B, \
+                                 pinned={}B/{}B, pageable={}B/{}B)",
+                                self.entry_bytes,
+                                inner.pinned_allocated_bytes,
+                                self.max_pinned_bytes,
+                                inner.pageable_allocated_bytes,
+                                self.max_pageable_bytes,
+                            ));
+                            (retired_empty, error)
+                        };
+                        drop(retired_empty);
+                        return Err(error);
+                    }
+                    allow_spill = true;
+                }
+            }
+        }
+    }
+
     /// Insert or overwrite a batch of entries (step-boundary operation).
-    /// When `pageable` is `true`, prefers pageable slabs first (falling back to pinned only if
+    /// When `pageable` is `true`, prefers pageable chunks first (falling back to pinned only if
     /// `max_pageable_bytes` cannot fit the batch). Returns logical IDs newly inserted.
     pub fn put_batch(&self, ids: &[usize], data: &[u8], pageable: bool) -> Result<Vec<usize>> {
         self.validate_batch(ids, data.len(), "state payload length")?;
@@ -381,131 +483,114 @@ impl HostStateMap {
             return Ok(Vec::new());
         }
         let primary_pinned = !pageable;
-
-        let (unique_new, primary_free, secondary_free, primary_budget, secondary_budget) = {
-            let inner = self.inner.lock();
-            let unique_new = if ids.len() == 1 {
-                usize::from(inner.locations[ids[0]].is_empty())
-            } else {
-                let mut seen = HashSet::with_capacity(ids.len());
-                ids.iter()
-                    .filter(|&&id| inner.locations[id].is_empty() && seen.insert(id))
-                    .count()
-            };
-            let pin_b = self
-                .max_pinned_bytes
-                .saturating_sub(inner.pinned_allocated_bytes);
-            let page_b = self
-                .max_pageable_bytes
-                .saturating_sub(inner.pageable_allocated_bytes);
-            if primary_pinned {
-                (
-                    unique_new,
-                    inner.count_idle_free(true),
-                    inner.count_idle_free(false),
-                    pin_b,
-                    page_b,
-                )
-            } else {
-                (
-                    unique_new,
-                    inner.count_idle_free(false),
-                    inner.count_idle_free(true),
-                    page_b,
-                    pin_b,
-                )
-            }
-        };
-
-        let mut allocated = Vec::new();
-        let mut need = unique_new.saturating_sub(primary_free);
-        if need > 0 {
-            let (slabs, got) =
-                self.allocate_slabs_outside_lock(primary_pinned, need, primary_budget);
-            allocated.extend(slabs);
-            need = need.saturating_sub(got);
-        }
-        if need > 0 {
-            need = need.saturating_sub(secondary_free);
-            if need > 0 {
-                let (slabs, got) =
-                    self.allocate_slabs_outside_lock(!primary_pinned, need, secondary_budget);
-                allocated.extend(slabs);
-                need = need.saturating_sub(got);
-            }
-        }
-        if need > 0 {
-            drop(allocated);
-            return Err(LoaderError::Capacity(format!(
-                "StateCache host RAM capacity exhausted for {} new entries of {}B \
-                 (max_pinned_bytes={}, max_pageable_bytes={})",
-                unique_new, self.entry_bytes, self.max_pinned_bytes, self.max_pageable_bytes
-            )));
-        }
-
-        let (result, retired) = {
-            let mut inner = self.inner.lock();
-            let mut retired = self.install_slabs_locked(&mut inner, allocated);
+        self.run_with_chunk_allocation(primary_pinned, true, true, |inner, allow_spill| {
             let mut seen_new = HashSet::new();
             let mut actual_new = 0usize;
-            let mut busy_error = None;
             for &entry_id in ids {
                 let loc = inner.locations[entry_id];
                 if loc.is_empty() {
                     if seen_new.insert(entry_id) {
                         actual_new += 1;
                     }
-                } else if !inner.slabs[loc.slab_index as usize]
+                } else if !inner.chunks[loc.chunk_index as usize]
                     .as_ref()
-                    .is_some_and(StateSlab::is_idle)
+                    .is_some_and(StateChunk::is_idle)
                 {
-                    busy_error = Some(LoaderError::State(format!(
-                        "state entry {entry_id} slab is busy and cannot be overwritten"
+                    return Err(LoaderError::State(format!(
+                        "state entry {entry_id} chunk is busy and cannot be overwritten"
                     )));
-                    break;
                 }
             }
-            let total_idle_free = inner.count_idle_free(true) + inner.count_idle_free(false);
-            let res = if let Some(err) = busy_error {
-                Err(err)
-            } else if total_idle_free < actual_new {
-                Err(LoaderError::Capacity(format!(
-                    "StateCache host RAM capacity exhausted for {actual_new} new entries of {}B",
-                    self.entry_bytes
-                )))
+            let primary_free = inner.count_idle_free(primary_pinned);
+            let secondary_free = inner.count_idle_free(!primary_pinned);
+            let pin_budget = self
+                .max_pinned_bytes
+                .saturating_sub(inner.pinned_allocated_bytes);
+            let page_budget = self
+                .max_pageable_bytes
+                .saturating_sub(inner.pageable_allocated_bytes);
+            let (primary_budget, secondary_budget) = if primary_pinned {
+                (pin_budget, page_budget)
             } else {
-                let mut newly_inserted = Vec::with_capacity(actual_new);
-                for (index, &entry_id) in ids.iter().enumerate() {
-                    let src = data[index * self.entry_bytes..].as_ptr();
-                    let existing = inner.locations[entry_id];
-                    if !existing.is_empty() {
-                        // SAFETY: `src` points to `entry_bytes` of `data`, disjoint from slabs.
-                        unsafe { inner.overwrite_slot(existing, src, self.entry_bytes) };
-                    } else {
-                        let dst_idx = inner
-                            .find_idle_free_slab(primary_pinned)
-                            .expect("verified idle free capacity");
-                        // SAFETY: `src` points to `entry_bytes` of `data`, disjoint from slabs.
-                        unsafe { inner.write_new_slot(dst_idx, entry_id, src, self.entry_bytes) };
-                        newly_inserted.push(entry_id);
-                    }
-                }
-                Ok(newly_inserted)
+                (page_budget, pin_budget)
             };
-            retired.extend(inner.take_empty_slabs(true));
-            (res, retired)
-        };
-        drop(retired);
-        result
+            let primary_need = actual_new.saturating_sub(primary_free);
+            let can_grow_primary =
+                !allow_spill && max_slots_in_budget(primary_budget, self.entry_bytes) > 0;
+            if primary_need > secondary_free || (primary_need > 0 && can_grow_primary) {
+                return Ok(WriteStep::NeedSlots {
+                    primary_need,
+                    primary_budget,
+                    secondary_free,
+                    secondary_budget,
+                });
+            }
+
+            let mut newly_inserted = Vec::with_capacity(actual_new);
+            for (index, &entry_id) in ids.iter().enumerate() {
+                let src = data[index * self.entry_bytes..].as_ptr();
+                let existing = inner.locations[entry_id];
+                if !existing.is_empty() {
+                    // SAFETY: `src` points to `entry_bytes` of `data`, disjoint from chunks.
+                    unsafe { inner.overwrite_slot(existing, src, self.entry_bytes) };
+                } else {
+                    let dst_idx = inner
+                        .find_idle_free_chunk(primary_pinned)
+                        .expect("verified idle free capacity");
+                    // SAFETY: `src` points to `entry_bytes` of `data`, disjoint from chunks.
+                    unsafe { inner.write_new_slot(dst_idx, entry_id, src, self.entry_bytes) };
+                    newly_inserted.push(entry_id);
+                }
+            }
+            Ok(WriteStep::Done(newly_inserted))
+        })
     }
 
-    pub fn put_bytes(&self, entry_id: usize, data: &[u8], pageable: bool) -> Result<bool> {
+    #[cfg(test)]
+    pub(in crate::host_store) fn put_bytes(
+        &self,
+        entry_id: usize,
+        data: &[u8],
+        pageable: bool,
+    ) -> Result<bool> {
         Ok(!self.put_batch(&[entry_id], data, pageable)?.is_empty())
     }
 
     /// Non-destructively read a batch of logical IDs into `destination` (step-boundary operation).
     pub fn read_batch_into(&self, ids: &[usize], destination: &mut [u8]) -> Result<Vec<bool>> {
-        self.validate_batch(ids, destination.len(), "state destination length")?;
+        // SAFETY: `destination` is an exclusively borrowed valid writable byte slice.
+        unsafe { self.read_batch_into_raw(ids, destination.as_mut_ptr(), destination.len()) }
+    }
+
+    /// Non-destructively read a batch of logical IDs into a raw writable CPU pointer without
+    /// materializing `&mut [u8]` over caller memory (safe even when `destination` is uninitialized
+    /// such as `torch.empty`; absent entries leave destination bytes untouched).
+    ///
+    /// # Safety
+    /// If `destination_bytes > 0`, `destination` must be non-null and exclusively writable for
+    /// `destination_bytes <= isize::MAX` bytes and disjoint from `HostStateMap` chunks.
+    pub unsafe fn read_batch_into_raw(
+        &self,
+        ids: &[usize],
+        destination: *mut u8,
+        destination_bytes: usize,
+    ) -> Result<Vec<bool>> {
+        if destination_bytes > isize::MAX as usize {
+            return Err(LoaderError::InvalidArgument(
+                "destination_bytes exceeds isize::MAX".into(),
+            ));
+        }
+        if destination_bytes > 0
+            && (destination.is_null()
+                || (destination as usize)
+                    .checked_add(destination_bytes)
+                    .is_none())
+        {
+            return Err(LoaderError::InvalidArgument(
+                "destination pointer must be non-null and non-wrapping".into(),
+            ));
+        }
+        self.validate_batch(ids, destination_bytes, "state destination length")?;
         let mut present = Vec::with_capacity(ids.len());
         if ids.is_empty() {
             return Ok(present);
@@ -517,83 +602,33 @@ impl HostStateMap {
                 present.push(false);
                 continue;
             }
-            let base = inner.slabs[loc.slab_index as usize]
+            let base = inner.chunks[loc.chunk_index as usize]
                 .as_ref()
-                .expect("live slab")
+                .expect("live chunk")
                 .get_pointer();
             let offset = (loc.slot_index as usize) * self.entry_bytes;
-            let dst = &mut destination[index * self.entry_bytes..(index + 1) * self.entry_bytes];
-            // SAFETY: `inner` lock keeps `base` live for `entry_bytes` at `offset`; `dst` is disjoint.
+            // SAFETY: `validate_batch` verified `ids.len() * entry_bytes == destination_bytes`,
+            // `inner` lock keeps `base` live for `entry_bytes` at `offset`, and caller guarantees
+            // `destination` is exclusively writable and disjoint from `HostStateMap` chunks.
             unsafe {
-                std::ptr::copy_nonoverlapping(base.add(offset), dst.as_mut_ptr(), self.entry_bytes);
+                std::ptr::copy_nonoverlapping(
+                    base.add(offset),
+                    destination.add(index * self.entry_bytes),
+                    self.entry_bytes,
+                );
             }
             present.push(true);
         }
         Ok(present)
     }
 
-    pub fn read_bytes_into(&self, entry_id: usize, destination: &mut [u8]) -> Result<bool> {
-        Ok(self.read_batch_into(&[entry_id], destination)?[0])
-    }
-
-    /// Zero-GPU-API bounce-evict entry writer for `MailboxStager` worker threads.
-    ///
-    /// # Safety
-    /// `src` must point to `self.entry_bytes` readable bytes disjoint from `self`'s slabs.
-    pub(in crate::host_store) unsafe fn write_entry_from_worker(
+    #[cfg(test)]
+    pub(in crate::host_store) fn read_bytes_into(
         &self,
-        inner: &mut StateMapInner,
-        entry_index: usize,
-        src: *const u8,
-        remaining_evicts: usize,
-    ) -> Result<()> {
-        let existing = inner.locations[entry_index];
-        if !existing.is_empty() {
-            if !inner.slabs[existing.slab_index as usize]
-                .as_ref()
-                .is_some_and(StateSlab::is_idle)
-            {
-                return Err(LoaderError::State(format!(
-                    "state entry {entry_index} slab is busy during bounce evict"
-                )));
-            }
-            // SAFETY: Caller guarantees `src` is readable and disjoint from slabs.
-            unsafe { inner.overwrite_slot(existing, src, self.entry_bytes) };
-            return Ok(());
-        }
-        let dst_idx = match inner.find_idle_free_slab(true) {
-            Some(idx) => idx,
-            None => {
-                let remaining_budget = self
-                    .max_pageable_bytes
-                    .saturating_sub(inner.pageable_allocated_bytes);
-                let max_fit = max_slots_in_budget(remaining_budget, self.entry_bytes);
-                if max_fit == 0 {
-                    return Err(LoaderError::Capacity(format!(
-                        "StateCache host RAM capacity exhausted during eviction \
-                         (pinned={}B/{}B, pageable={}B/{}B)",
-                        inner.pinned_allocated_bytes,
-                        self.max_pinned_bytes,
-                        inner.pageable_allocated_bytes,
-                        self.max_pageable_bytes
-                    )));
-                }
-                let desired = remaining_evicts
-                    .clamp(1, self.target_slab_slots)
-                    .min(max_fit);
-                let (_, region) = allocate_halving(desired, self.entry_bytes, |bytes| {
-                    AlignedRegion::allocate(bytes)
-                })?;
-                inner.insert_slab(StateSlab::new(
-                    SlabMemory::Pageable(region),
-                    self.entry_bytes,
-                    self.max_entries,
-                ))
-            }
-        };
-        // SAFETY: Caller guarantees `src` is readable and disjoint from slabs.
-        unsafe { inner.write_new_slot(dst_idx, entry_index, src, self.entry_bytes) };
-        Ok(())
+        entry_id: usize,
+        destination: &mut [u8],
+    ) -> Result<bool> {
+        Ok(self.read_batch_into(&[entry_id], destination)?[0])
     }
 
     pub fn delete(&self, ids: &[usize]) {
@@ -608,7 +643,7 @@ impl HostStateMap {
             }
             compact_tier_locked(&mut inner, true, self.entry_bytes);
             compact_tier_locked(&mut inner, false, self.entry_bytes);
-            inner.take_empty_slabs(true)
+            inner.take_empty_chunks(true)
         };
         drop(retired);
     }
@@ -616,6 +651,7 @@ impl HostStateMap {
     pub fn clear(&self) {
         let retired = {
             let mut inner = self.inner.lock();
+            inner.clear_epoch = inner.clear_epoch.wrapping_add(1);
             if inner.live_entries > 0 {
                 inner.locations.fill(SlotLocation::EMPTY);
                 inner.live_entries = 0;
@@ -623,22 +659,22 @@ impl HostStateMap {
             let mut retired = Vec::new();
             let reserved_entries = inner.reserved_entries;
             let mut kept_pinned_slots = 0usize;
-            for idx in 0..inner.slabs.len() {
-                let Some(slab) = inner.slabs[idx].as_mut() else {
+            for idx in 0..inner.chunks.len() {
+                let Some(chunk) = inner.chunks[idx].as_mut() else {
                     continue;
                 };
-                if slab.active_leases > 0 || slab.in_flight_writes() > 0 {
-                    // Detach leased slab; `StateSlab::drop` leaks backing memory (leak-over-UAF)
-                    // so `clear()` never spin-hangs and never reuses a leased slab's slots.
-                    if let Some(leaked) = inner.take_slab(idx) {
+                if chunk.active_leases > 0 || chunk.in_flight_writes > 0 {
+                    // Remove leased chunk; `StateChunk::drop` leaks backing memory (leak-over-UAF)
+                    // so `clear()` never spin-hangs and never reuses a leased chunk's slots.
+                    if let Some(leaked) = inner.take_chunk(idx) {
                         retired.push(leaked);
                     }
                     continue;
                 }
-                if slab.is_pinned() && kept_pinned_slots < reserved_entries {
-                    slab.reset_slots();
-                    kept_pinned_slots += slab.capacity as usize;
-                } else if let Some(removed) = inner.take_slab(idx) {
+                if chunk.is_pinned() && kept_pinned_slots < reserved_entries {
+                    chunk.reset_slots();
+                    kept_pinned_slots += chunk.capacity as usize;
+                } else if let Some(removed) = inner.take_chunk(idx) {
                     retired.push(removed);
                 }
             }
@@ -657,7 +693,7 @@ impl Drop for HostStateMap {
             inner.live_entries = 0;
             inner.pinned_allocated_bytes = 0;
             inner.pageable_allocated_bytes = 0;
-            std::mem::take(&mut inner.slabs)
+            std::mem::take(&mut inner.chunks)
         };
         drop(retired);
     }

@@ -381,7 +381,10 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(
     loader.unload()
 
 
-def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None:
+def test_prefetch_reserves_buffer_before_gil_release_and_clears_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lock-free `_stage_buffer` marks `in_use=True; current_key=None` before DMA and recovers on error."""
     torch.manual_seed(410)
     ref = _HybridDit(dim=16, n_double=2, n_single=2)
     idx = _save_model_weights(ref, tmp_path / "atomic_claim.safetensors")
@@ -396,52 +399,35 @@ def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None
         num_block_buffers=1,
     )
     loader.load(max_vram_bytes=loader.min_vram_bytes)
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None
 
-    # Warm double_blocks[1] into pinned RAM so the racing prefetch exercises the live claim path.
+    with use_block(ref.double_blocks[0], loader):
+        pass
     with use_block(ref.double_blocks[1], loader):
         pass
-    loader._blocks.streamer.invalidate_idle_buffers()
+    # Simulate an error mid-DMA during prefetch: `in_use` is cleared and victim key is invalidated.
+    orig_transfer = host._transfer_batch_to_gpu
+    observed_during_dma: list[tuple[bool, object]] = []
 
-    from piper_loader import _block_stream
+    def failing_pinned_transfer(*args: object, **kwargs: object) -> object:
+        if kwargs.get("pinned_only"):
+            bufs = [b for group in pool._buffers_by_layout.values() for b in group]
+            observed_during_dma.extend((b.in_use, b.current_key) for b in bufs if b.in_use)
+            raise RuntimeError("injected dma failure")
+        return orig_transfer(*args, **kwargs)  # type: ignore[arg-type]
 
+    monkeypatch.setattr(host, "_transfer_batch_to_gpu", failing_pinned_transfer)
+    with pytest.raises(RuntimeError, match="injected dma failure"):
+        with use_block(ref.embed, loader, prefetch=ref.double_blocks[0]):
+            pass
+    monkeypatch.undo()
+    assert observed_during_dma == [(True, None)]
+    assert not loader._bound.blocks.has_active_stream
     expected_w0 = idx["double_blocks.0.fc1.weight"].read_cpu()
-    ctx_entered = threading.Event()
-    ctx_release = threading.Event()
-    orig_device_ctx = _block_stream.enter_device_context
-    block_prefetch_thread = threading.local()
-
-    def gating_device_ctx(device: torch.device, *, enabled: bool = True):
-        if getattr(block_prefetch_thread, "pause", False):
-            ctx_entered.set()
-            assert ctx_release.wait(timeout=5.0)
-        return orig_device_ctx(device, enabled=enabled)
-
-    _block_stream.enter_device_context = gating_device_ctx
-    racer_err: list[BaseException] = []
-
-    def run_paused_prefetch() -> None:
-        block_prefetch_thread.pause = True
-        try:
-            with use_block(ref.embed, loader, prefetch=ref.double_blocks[1]):
-                pass
-        except BaseException as exc:  # pragma: no cover - asserted empty
-            racer_err.append(exc)
-
-    racer = threading.Thread(target=run_paused_prefetch)
-    racer.start()
-    try:
-        assert ctx_entered.wait(timeout=5.0)
-        with use_block(ref.double_blocks[0], loader):
-            ctx_release.set()
-            racer.join(timeout=5.0)
-            torch.testing.assert_close(ref.double_blocks[0].fc1.weight.data, expected_w0)
-            with pytest.raises(RuntimeError, match="while a streamed block is active"):
-                loader.unload()
-    finally:
-        ctx_release.set()
-        racer.join(timeout=5.0)
-        _block_stream.enter_device_context = orig_device_ctx
-    assert not racer_err
+    with use_block(ref.double_blocks[0], loader):
+        torch.testing.assert_close(ref.double_blocks[0].fc1.weight.data, expected_w0)
+    loader.close()
 
 
 def test_negative_validation_early_break_and_abort_staging_recovery(tmp_path: Path) -> None:
@@ -554,7 +540,8 @@ def test_use_prefetch_sequence_multi_layout_and_self_eviction_guard() -> None:
     for blk in (*shell.a_blocks, *shell.b_blocks):
         with use_block(blk, loader):
             pass
-    loader._blocks.streamer.invalidate_idle_buffers()
+    assert loader._bound.blocks.stream_pool is not None
+    loader._bound.blocks.stream_pool.invalidate_idle_buffers()
     st0 = loader.block_stats
 
     # 1. Resident module entering with a multi-layout prefetch list stages both layouts as hits.
@@ -627,7 +614,8 @@ def test_use_prefetch_three_streaming_slots_stages_two_ahead() -> None:
         for blk in shell3.a_blocks[:3]:
             with use_block(blk, loader3):
                 pass
-        loader3._blocks.streamer.invalidate_idle_buffers()
+        assert loader3._bound.blocks.stream_pool is not None
+        loader3._bound.blocks.stream_pool.invalidate_idle_buffers()
         with use_block(shell3.a_blocks[0], loader3, prefetch=(shell3.a_blocks[1], shell3.a_blocks[2])):
             torch.testing.assert_close(shell3.a_blocks[0](x), ref.a_blocks[0](x))
         st = loader3.block_stats
@@ -792,7 +780,7 @@ def test_model_loader_partial_init_rollback_unregisters_private_memory() -> None
         )
     wid_after = host._register(probe)
     assert wid_after > wid_before + 1
-    scratch = torch.empty(16, dtype=torch.uint8)
+    scratch = torch.zeros(16, dtype=torch.uint8)
     for leaked_wid in range(wid_before + 1, wid_after):
         with pytest.raises((KeyError, ValueError, RuntimeError)):
             host._read_cpu_region([leaked_wid], scratch, [0])
@@ -903,22 +891,27 @@ def test_entry_guard_unregister_all_rejects_pending_tickets() -> None:
     """EntryGuard refuses unregister_all with pending tickets (with or without owned IDs)."""
     _, host = _fake_host()
     guard = host._create_guard(torch.device("cpu"))
-    guard.record_ticket(1, 41, None)
+    shared = host._register(torch.ones((8, 8), dtype=torch.float32))
+    dst = torch.empty((8, 8), dtype=torch.float32)
+    tk1 = host._transfer_batch_to_gpu([shared], [int(dst.data_ptr())], stream=1, guard=guard, keep_alive=(dst,))
+    assert tk1 > 0 and guard.has_pending_tickets()
     with pytest.raises(RuntimeError, match="pending"):
         guard.unregister_all()
-    guard.clear_ticket(1, 41)
+    guard.drain_tickets()
+    assert not guard.has_pending_tickets()
 
     wid = host._register(torch.ones((8, 8), dtype=torch.float32))
     wid2 = host._register(torch.zeros((8, 8), dtype=torch.float32))
     guard.track_entries((wid, wid2))
-    guard.record_ticket(1, 42, None)
+    tk2 = host._transfer_batch_to_gpu([wid], [int(dst.data_ptr())], stream=1, guard=guard, keep_alive=(dst,))
+    assert tk2 > tk1 and guard.has_pending_tickets()
     with pytest.raises(RuntimeError, match="pending"):
         guard.unregister_all()
     with pytest.raises(RuntimeError, match="pending"):
         guard.unregister_entries((wid,))
     guard.unregister_entries(())  # empty selection is a no-op
     assert host._raw.get_entry_bytes(wid) == 8 * 8 * 4
-    guard.clear_ticket(1, 42)
+    guard.drain_tickets()
     guard.unregister_entries((wid,))
     with pytest.raises(ValueError, match="unknown EntryId"):
         host._raw.get_entry_bytes(wid)
@@ -951,7 +944,7 @@ def test_close_and_unload_leak_over_uaf_through_gc_on_sync_failure() -> None:
         )
 
     ldr = _make_loader()
-    assert ldr._blocks.vram_bytes == 0  # unloaded _SubLoader reports 0 VRAM
+    assert ldr._bound.blocks.vram_bytes == 0  # unloaded _SubLoader reports 0 VRAM
     ldr.load(max_vram_bytes=ldr.min_vram_bytes)
     assert ldr.is_offloaded and host.stats.num_pinned_entries > 0
     pinned_before = host.stats.num_pinned_entries
@@ -1036,25 +1029,29 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
 
     # 2) After a failed set_adapters() leaves dirty params / closed mailbox, load() does a full recovery reload.
     ldr.set_adapters([])
-    orig_setup = ldr._blocks.streamer._open_mailbox
-    fail_once = True
+    pool = ldr._bound.blocks.stream_pool
+    assert pool is not None
+    orig_setup, failed_once = pool.open_mailbox, False
 
-    def _boom_once(overflow: list[object]) -> None:
-        nonlocal fail_once
-        if fail_once:
-            fail_once = False
+    def _boom_once(*args: object, **kwargs: object) -> None:
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
             raise RuntimeError("injected mailbox restore failure")
-        orig_setup(overflow)  # type: ignore[arg-type]
+        orig_setup(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(ldr._blocks.streamer, "_open_mailbox", _boom_once)
+    monkeypatch.setattr(pool, "open_mailbox", _boom_once)
     with pytest.raises(RuntimeError, match="injected mailbox restore failure"):
         ldr.set_adapters([Adapter(values={"head.weight": torch.full((8, 8), 5.0)})])
 
-    assert ldr._blocks.needs_adapter_refresh
+    assert ldr._bound.blocks.needs_adapter_refresh
     ldr.load(max_vram_bytes=ldr.min_vram_bytes)
-    assert not ldr._blocks.needs_adapter_refresh
+    assert (
+        not ldr._bound.blocks.needs_adapter_refresh
+        and ldr._bound.blocks.stream_pool is not None
+        and ldr._bound.blocks.stream_pool.has_open_mailbox
+    )
     torch.testing.assert_close(shell.head.weight.data, base_head)
-    assert ldr._blocks.streamer.has_open_mailbox
     ldr.close()
 
     # 3) On device="cpu" with a real GPU HostStore, offloaded blocks need no mailbox -> live resize stays in-place.
@@ -1066,7 +1063,7 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
             cpu_shell, sd, store=gpu_host, device="cpu", offload_blocks=(cpu_shell.blocks,), num_block_buffers=1
         )
         cpu_ldr.load(max_vram_bytes=cpu_ldr.min_vram_bytes)
-        assert cpu_ldr.is_offloaded and not cpu_ldr._blocks.needs_adapter_refresh
+        assert cpu_ldr.is_offloaded and not cpu_ldr._bound.blocks.needs_adapter_refresh
         cpu_head = cpu_shell.head.weight
         cpu_ldr.load(max_vram_bytes=None)
         assert cpu_shell.head.weight is cpu_head and not cpu_ldr.is_offloaded
@@ -1213,7 +1210,7 @@ def test_cold_stream_blocks_warms_pinned_ram_and_warm_reuses_pinned_dma(
 
 
 def test_eager_stream_blocks_bypasses_mailbox_and_uses_single_capture_ring(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Eager blocks (cold, warm, and uncached) route via HostStore DMA; mailbox stays 1-ring for capture."""
     for pinned in (64 * 1024 * 1024, 0):
@@ -1223,20 +1220,34 @@ def test_eager_stream_blocks_bypasses_mailbox_and_uses_single_capture_ring(
         x = torch.randn(2, 16)
         expected = ref(x)
         try:
-            mailbox = loader._blocks.streamer._mailbox
+            assert loader._bound.blocks.stream_pool is not None
+            mailbox = loader._bound.blocks.stream_pool._mailbox
             assert mailbox is not None and mailbox.num_rings == 1
+            preregistered_tags = len(mailbox._tag_map)
+            assert preregistered_tags > 0
+
+            mailbox_fetches = 0
+            orig_fetch = mailbox.fetch_segmented_stage
+
+            def _spy_fetch(*args: object, _orig: object = orig_fetch, **kwargs: object) -> None:
+                nonlocal mailbox_fetches
+                mailbox_fetches += 1
+                _orig(*args, **kwargs)  # type: ignore[operator]
+
+            monkeypatch.setattr(mailbox, "fetch_segmented_stage", _spy_fetch)
             for _ in range(2):
                 torch.testing.assert_close(shell(x, loader=loader), expected)
-            # Eager passes must never touch HostMailbox (zero tags registered).
-            assert len(mailbox._tag_map) == 0
+            # Eager passes must never invoke HostMailbox staging (route via HostStore DMA).
+            assert mailbox_fetches == 0
 
-            # Capture mode still stages cleanly through the 1-ring HostMailbox.
+            # Capture mode stages through the 1-ring HostMailbox with zero additional tag growth.
             rt._raw.set_fake_capturing(True)
             try:
                 torch.testing.assert_close(shell(x, loader=loader), expected)
             finally:
                 rt._raw.set_fake_capturing(False)
-            assert len(mailbox._tag_map) > 0
+            assert mailbox_fetches > 0
+            assert len(mailbox._tag_map) == preregistered_tags
         finally:
             loader.close()
 
@@ -1253,12 +1264,13 @@ def test_eager_tail_prefetch_exception_and_capture_transition_zero_gpu_syncs(
         with pytest.raises(RuntimeError, match="abort_mid_stream"):
             for _ in stream_blocks(shell.double_blocks, loader):
                 raise RuntimeError("abort_mid_stream")
-        assert not loader._blocks.has_active_stream
+        assert not loader._bound.blocks.has_active_stream
 
         # Normal exit keeps warm tail-prefetched block in its GPU buffer for the next block.
         with use_block(shell.single_blocks[0], loader):
             pass
-        loader._blocks.streamer.invalidate_idle_buffers()
+        assert loader._bound.blocks.stream_pool is not None
+        loader._bound.blocks.stream_pool.invalidate_idle_buffers()
         h = shell.embed(x)
         for blk in stream_blocks(shell.double_blocks, loader, prefetch=shell.single_blocks[0]):
             h = blk(h)
@@ -1324,7 +1336,7 @@ def test_cold_block_staging_surfaces_checkpoint_error_and_recovers_on_unload(
         with pytest.raises(CheckpointError, match="checkpoint"):
             with use_block(shell.double_blocks[0], loader):
                 pass
-        assert not loader._blocks.has_active_stream
+        assert not loader._bound.blocks.has_active_stream
 
         rt._raw.set_fake_capturing(True)
         try:
@@ -1333,7 +1345,7 @@ def test_cold_block_staging_surfaces_checkpoint_error_and_recovers_on_unload(
                     pass
         finally:
             rt._raw.set_fake_capturing(False)
-        assert not loader._blocks.has_active_stream
+        assert not loader._bound.blocks.has_active_stream
         loader.unload()
     finally:
         loader.close()
@@ -1342,7 +1354,7 @@ def test_cold_block_staging_surfaces_checkpoint_error_and_recovers_on_unload(
 def test_streaming_block_slab_padding_included_in_vram_budget_and_reporting(
     tmp_path: Path,
 ) -> None:
-    """64B raw_slab padding is reflected in min_vram_bytes, vram_bytes, and plan_num_resident."""
+    """64B raw_buffer padding is reflected in min_vram_bytes, vram_bytes, and plan_num_resident."""
     torch.manual_seed(1392)
 
     class _MixedScalarBlock(nn.Module):
@@ -1374,12 +1386,13 @@ def test_streaming_block_slab_padding_included_in_vram_budget_and_reporting(
         loader.load(max_vram_bytes=loader.min_vram_bytes)
         assert loader.num_resident_blocks == 0 and loader.num_streamed_blocks == 4
         assert loader.vram_bytes == 2 * 2304
+        assert loader._bound.blocks.stream_pool is not None
         buffers = [
             buf
-            for bufs in loader._blocks.streamer._buffers_by_layout.values()
+            for bufs in loader._bound.blocks.stream_pool._buffers_by_layout.values()
             for buf in bufs
         ]
-        assert sum(int(b.raw_slab.nbytes) for b in buffers if b.raw_slab is not None) == loader.vram_bytes
+        assert sum(int(b.raw_buffer.nbytes) for b in buffers if b.raw_buffer is not None) == loader.vram_bytes
     finally:
         loader.close()
 
@@ -1413,78 +1426,84 @@ def test_streaming_block_slab_padding_included_in_vram_budget_and_reporting(
         loader_s.close()
 
 
-def test_dual_ring_slice_split_exception_order() -> None:
+def test_dual_ring_slice_split_exception_order(monkeypatch: pytest.MonkeyPatch) -> None:
     """CPU CI: split-wave ring-0 fault drains ring 1 without masking, even inside an active `except`."""
+    import contextlib
+    from collections import deque
     from types import SimpleNamespace
 
-    from piper_loader._slice_runtime import OffloadRuntime
-    from piper_loader._staging import MailboxPipeline
+    from piper_loader._slice_runtime import SliceOffloadRuntime, _WavePlan
+    from piper_loader._staging import MailboxHandle
 
     calls: list[str] = []
-
-    def _make_failing_complete(name: str):
-        def _complete() -> None:
-            calls.append(name)
-            raise RuntimeError(f"{name} boom")
-
-        return _complete
-
-    fake_mailbox = SimpleNamespace(
-        validate_status=lambda: None, mailbox=object(), num_rings=2, num_free_rings=2, max_entries=16
-    )
-    fake_mailbox.open_pipeline = lambda: MailboxPipeline(fake_mailbox)  # type: ignore[arg-type]
-    fake_runtime = object.__new__(OffloadRuntime)
-    object.__setattr__(fake_runtime, "mailbox", fake_mailbox)
-    object.__setattr__(fake_runtime, "slab_transfer_bytes", (4 * 1024 * 1024,))
-
-    orig_stage = OffloadRuntime.stage_slices
     submits = 0
+    fake_mailbox = object.__new__(MailboxHandle)
+    fake_mailbox.device = torch.device("cpu")
+    fake_mailbox._rings = (
+        SimpleNamespace(mailbox=object(), orphaned=False),
+        SimpleNamespace(mailbox=object(), orphaned=False),
+    )  # type: ignore[assignment]
+    fake_mailbox._in_flight = deque()
+    fake_mailbox.max_entries = 16
+    object.__setattr__(fake_mailbox, "validate_status", lambda: None)
 
-    def _fake_stage(plan: object, s: int, e: int, d: int, *, is_async: bool = False):
+    fake_runtime = object.__new__(SliceOffloadRuntime)
+    for attr, val in (("mailbox", fake_mailbox), ("slab_transfer_bytes", (4 * 1024 * 1024,))):
+        object.__setattr__(fake_runtime, attr, val)
+    orig_stage = SliceOffloadRuntime.stage_slices
+
+    def _fail_ring(name: str) -> None:
+        calls.append(name)
+        raise RuntimeError(f"{name} boom")
+
+    def _fake_stage(plan: object, s: int, e: int, d: int, *, is_async: bool = False) -> None:
         nonlocal submits
         if is_async:
-            name = f"ring{submits}"
+            name, ring = f"ring{submits}", fake_mailbox._rings[submits]
             submits += 1
-            return _make_failing_complete(name)
-        return orig_stage(fake_runtime, plan, s, e, d, is_async=False)  # type: ignore[arg-type]
+            fake_mailbox._in_flight.append((ring, lambda _n=name: _fail_ring(_n)))
+            return
+        orig_stage(fake_runtime, plan, s, e, d, is_async=False)  # type: ignore[arg-type]
 
     object.__setattr__(fake_runtime, "stage_slices", _fake_stage)
     with pytest.raises(RuntimeError, match="ring0 boom"):
         orig_stage(fake_runtime, SimpleNamespace(dst_slots=None), 0, 4, 0)  # type: ignore[arg-type]
-    assert calls == ["ring0", "ring1"]
+    assert calls == ["ring0", "ring1"] and not fake_mailbox.has_pending
 
     calls.clear()
     submits = 0
+    for ring in fake_mailbox._rings:
+        ring.orphaned = False
     try:
         raise ValueError("outer handled exception")
     except ValueError:
         with pytest.raises(RuntimeError, match="ring0 boom"):
             orig_stage(fake_runtime, SimpleNamespace(dst_slots=None), 0, 4, 0)  # type: ignore[arg-type]
-    assert calls == ["ring0", "ring1"]
+    assert calls == ["ring0", "ring1"] and not fake_mailbox.has_pending
 
-    # _finish_wave must still drain pending pipeline rings even if plan_ready.record raises.
-    import contextlib
-
-    from piper_loader._slice_runtime import _WavePlan
-
+    # _finish_wave must still drain pending mailbox rings even if plan_ready.record raises.
     drained_wave: list[str] = []
-    pipe = MailboxPipeline(fake_mailbox)  # type: ignore[arg-type]
-    pipe.push(lambda: drained_wave.append("wave1"))
-    fake_event_fail = SimpleNamespace(record=lambda _s: (_ for _ in ()).throw(RuntimeError("event boom")))
-    fake_event_ok = SimpleNamespace(record=lambda _s: None)
+    fake_mailbox._in_flight.append((fake_mailbox._rings[0], lambda: drained_wave.append("wave1")))
     fake_stream = SimpleNamespace(wait_event=lambda _e: None)
     fake_streams = SimpleNamespace(
-        plan_ready=fake_event_fail, copy_stream=fake_stream, copy_join=fake_event_ok
+        plan_ready=SimpleNamespace(record=lambda _s: (_ for _ in ()).throw(RuntimeError("event boom"))),
+        copy_stream=fake_stream,
+        copy_join=SimpleNamespace(record=lambda _s: None),
     )
     wave_obj = _WavePlan(
         plan=SimpleNamespace(), max_misses=4, wave_slots=2, use_double_buffer=True,  # type: ignore[arg-type]
-        can_pipeline=True, gpu=(fake_streams, fake_stream), on_copy_stream=True, pipeline=pipe,  # type: ignore[arg-type]
+        can_async_wave=True, can_pipeline_copy=True, compute_stream=fake_stream, on_copy_stream=True,  # type: ignore[arg-type]
     )
-    object.__setattr__(fake_runtime, "device", torch.device("cpu"))
-    object.__setattr__(fake_runtime, "_stream_cleanup", lambda _s, *, exception_active: contextlib.nullcontext())
+    for attr, val in (
+        ("device", torch.device("cpu")),
+        ("streams", fake_streams),
+        ("_stream_cleanup", lambda _s, *, exception_active: contextlib.nullcontext()),
+    ):
+        object.__setattr__(fake_runtime, attr, val)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
     with pytest.raises(RuntimeError, match="event boom"):
-        OffloadRuntime._finish_wave(fake_runtime, wave_obj, exception_active=False)
-    assert drained_wave == ["wave1"] and pipe.is_empty
+        SliceOffloadRuntime._finish_wave(fake_runtime, wave_obj, exception_active=False)
+    assert drained_wave == ["wave1"] and not fake_mailbox.has_pending
 
 
 def test_num_block_buffers_1_strided_blocks_and_host_prefetch_scan_ahead(tmp_path: Path) -> None:
@@ -1586,7 +1605,8 @@ def test_num_block_buffers_1_scan_ahead_vram_prefix_nonuniform_and_early_break(
 
     seen_host_prefetches: list[tuple[int, ...]] = []
     clear_calls = 0
-    streamer = loader._blocks.streamer
+    streamer = loader._bound.blocks.stream_pool
+    assert streamer is not None
     orig_prefetch_host = streamer._prefetch_host_blocks
     orig_guard = loader._guard
 
@@ -1599,14 +1619,15 @@ def test_num_block_buffers_1_scan_ahead_vram_prefix_nonuniform_and_early_break(
         def __getattr__(self, name: str) -> object:
             return getattr(orig_guard, name)
 
-    def spy_prefetch(next_blocks, *, plan):
-        seen_host_prefetches.append(tuple(b.block_id for b in next_blocks))
-        orig_prefetch_host(next_blocks, plan=plan)
+    def spy_prefetch(next_blocks, *, start=0, skip_block_id=None, plan):
+        seen_host_prefetches.append(
+            tuple(b.block_id for b in next_blocks[start:] if b.block_id != skip_block_id)
+        )
+        orig_prefetch_host(next_blocks, start=start, skip_block_id=skip_block_id, plan=plan)
 
     spy_guard = _SpyGuard()
     monkeypatch.setattr(streamer, "_prefetch_host_blocks", spy_prefetch)
     monkeypatch.setattr(loader, "_guard", spy_guard)
-    monkeypatch.setattr(streamer, "_guard", spy_guard)
     try:
         h = x
         for i, blk in enumerate(stream_blocks(shell.blocks, loader)):
@@ -1844,7 +1865,8 @@ def test_eager_prefetch_protects_buffered_hit_and_active_value_adapter(tmp_path:
         host.clear_idle()
         with use_block(shell.single_blocks[0], loader):
             torch.testing.assert_close(shell.single_blocks[0].fc1.weight.data, repl_w)
-        loader._blocks.streamer.invalidate_idle_buffers()
+        assert loader._bound.blocks.stream_pool is not None
+        loader._bound.blocks.stream_pool.invalidate_idle_buffers()
         st_val = loader.block_stats
         with use_block(shell.double_blocks[0], loader, prefetch=shell.single_blocks[0]):
             assert loader.block_stats.prefetches == st_val.prefetches + 1
@@ -1856,20 +1878,19 @@ def test_eager_prefetch_protects_buffered_hit_and_active_value_adapter(tmp_path:
         loader.close()
 
 
-def test_eager_prefetch_post_copy_toctou_invalidates_buffer_and_counts_eviction(
+def test_eager_block_with_lora_batches_into_single_transfer_and_atomic_toctou(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#149: Post-copy `_PrefetchSkippedError` TOCTOU invalidates overwritten buffer and increments evictions."""
+    """Block + LoRA eager staging batches base + adapter entries into 1 FFI transfer (atomic TOCTOU)."""
     torch.manual_seed(1494)
     ref = _HybridDit(dim=32, n_double=3, n_single=2)
     idx = _save_model_weights(ref, tmp_path / "issue149_post_toctou_base.safetensors")
     x = torch.randn(2, 32)
+    out_dim, in_dim = ref.double_blocks[2].fc1.weight.shape
+    lora_a, lora_b = torch.randn(4, in_dim) * 0.05, torch.randn(out_dim, 4) * 0.05
     lora_path = tmp_path / "issue149_post_toctou.safetensors"
     save_file(
-        {
-            "double_blocks.2.fc1.lora_A.weight": torch.randn(4, 32) * 0.05,
-            "double_blocks.2.fc1.lora_B.weight": torch.randn(32, 4) * 0.05,
-        },
+        {"double_blocks.2.fc1.lora_A.weight": lora_a, "double_blocks.2.fc1.lora_B.weight": lora_b},
         lora_path,
     )
     lora_idx = SafetensorsIndex.open(lora_path)
@@ -1884,38 +1905,437 @@ def test_eager_prefetch_post_copy_toctou_invalidates_buffer_and_counts_eviction(
     )
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     try:
-        # Warm double_blocks[2] base weights before installing LoRA, then occupy both GPU buffers.
-        with use_block(shell.double_blocks[2], loader):
-            pass
+        # 1. Eager miss with LoRA issues EXACTLY 1 batched `_transfer_batch_to_gpu` call (base + A + B).
         loader.set_adapters([Adapter({k: lora_idx[k] for k in lora_idx})], [1.0])
+        orig_transfer = host._transfer_batch_to_gpu
+        batch_sizes: list[int] = []
+        monkeypatch.setattr(
+            host,
+            "_transfer_batch_to_gpu",
+            lambda eids, *a, **k: (batch_sizes.append(len(eids)), orig_transfer(eids, *a, **k))[1],
+        )
+        with use_block(shell.double_blocks[2], loader):
+            out = shell.double_blocks[2](x)
+        monkeypatch.undo()
+        assert len(batch_sizes) == 1 and batch_sizes[0] > 2
+        ref.double_blocks[2].fc1.weight.data.addmm_(lora_b, lora_a)
+        torch.testing.assert_close(out, ref.double_blocks[2](x))
+
+        # 2. Concurrent `pinned_only=True` TOCTOU miss on block+LoRA prefetch returns None before
+        #    writing any bytes -> victim buffer (`double_blocks[1]`) stays an intact cache hit!
         with use_block(shell.double_blocks[0], loader), use_block(shell.double_blocks[1], loader):
             pass
+        pinned_calls = 0
 
-        orig_transfer = host._transfer_batch_to_gpu
-        calls = 0
+        def fail_pinned(*args: object, **kwargs: object) -> object:
+            nonlocal pinned_calls
+            if kwargs.get("pinned_only"):
+                pinned_calls += 1
+                return None
+            return orig_transfer(*args, **kwargs)  # type: ignore[arg-type]
 
-        def fail_second_pinned(*args, **kwargs):
-            nonlocal calls
-            if not kwargs.get("pinned_only"):
-                return orig_transfer(*args, **kwargs)
-            calls += 1
-            return orig_transfer(*args, **kwargs) if calls == 1 else None
-
-        st_post = loader.block_stats
+        st_before = loader.block_stats
         monkeypatch.setattr(host, "_is_all_pinned", lambda _ids: True)
-        monkeypatch.setattr(host, "_transfer_batch_to_gpu", fail_second_pinned)
+        monkeypatch.setattr(host, "_transfer_batch_to_gpu", fail_pinned)
         with use_block(shell.double_blocks[0], loader, prefetch=shell.double_blocks[2]):
             pass
         monkeypatch.undo()
-        assert calls == 2
-        assert loader.block_stats.prefetches == st_post.prefetches
-        assert loader.block_stats.evictions == st_post.evictions + 1
-        assert not loader._blocks.has_active_stream
-        # Buffer holding double_blocks[1] was overwritten by base DMA -> invalidated (miss, not corrupt hit).
-        misses_before = loader.block_stats.misses
+        assert pinned_calls == 1 and not loader._bound.blocks.has_active_stream
+        assert (loader.block_stats.prefetches, loader.block_stats.evictions) == (
+            st_before.prefetches, st_before.evictions
+        )
+        hits_before = loader.block_stats.hits
         with use_block(shell.double_blocks[1], loader):
             _ = shell.double_blocks[1](x)
-        assert loader.block_stats.misses == misses_before + 1
+        assert loader.block_stats.hits == hits_before + 1
     finally:
         loader.close()
+
+
+def _make_hybrid_capture_loader() -> tuple[GpuRuntime, HostStore, nn.Module, nn.Module, ModelLoader[nn.Module]]:
+    rt, host = _fake_host()
+
+    class _Hybrid(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.prefix = nn.ModuleList([nn.Linear(16, 16, bias=False)])
+            self.tail = nn.ModuleList([nn.Linear(16, 16, bias=False) for _ in range(2)])
+            self.requires_grad_(False)
+
+    ref = _Hybrid()
+    sd = {k: v.detach().clone() for k, v in ref.state_dict().items()}
+    with torch.device("meta"):
+        shell = _Hybrid()
+    loader = ModelLoader(
+        shell, sd, store=host, device="cpu",
+        offload_blocks=(*shell.prefix, *shell.tail), num_block_buffers=1,
+    )
+    loader.load(max_vram_bytes=2 * 16 * 16 * 4)
+    assert loader.num_resident_blocks == 1 and loader.num_streamed_blocks == 2
+    return rt, host, ref, shell, loader
+
+
+def test_block_stream_capture_scope_isolation_does_not_wait_uncaptured_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hybrid capture prefix scope invalidates idle buffers and skips uncaptured ready_event wait."""
+    import piper_loader._block_stream as bs_mod
+    from piper_loader._block_stream import _CaptureState
+
+    _, host, _, shell, loader = _make_hybrid_capture_loader()
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None
+    x = torch.randn(2, 16)
+    try:
+        pool._capture_state = _CaptureState.CAPTURED
+        with use_block(shell.tail[0], loader):  # type: ignore[index]
+            _ = shell.tail[0](x)  # type: ignore[index]
+        buf0 = next(iter(pool._buffers_by_layout.values()))[0]
+        assert buf0.current_key is not None
+
+        waited_events: list[object] = []
+
+        class _FakeStream:
+            def __init__(self, handle: int) -> None:
+                self.cuda_stream = handle
+
+            def wait_event(self, ev: object) -> None:
+                waited_events.append(ev)
+
+        class _FakeEvent:
+            def record(self, _stream: object) -> None:
+                pass
+
+        fake_compute, fake_copy = _FakeStream(101), _FakeStream(202)
+        with monkeypatch.context() as mp:
+            mp.setattr(pool._streams, "_cuda", (fake_copy, _FakeEvent()))
+            mp.setattr(buf0, "ready_event", _FakeEvent())
+            mp.setattr(bs_mod, "is_current_stream_capturing", lambda _rt, _dev: True)
+            mp.setattr(host.runtime, "is_stream_capturing", lambda handle: handle == 101)
+            mp.setattr(torch.cuda, "current_stream", lambda _dev=None: fake_compute)
+            pool.enter_stream_scope()
+            assert buf0.current_key is None
+            buf0.current_key = (999, 0)
+            pool.exit_stream_scope(exception_active=False)
+            assert waited_events == [] and buf0.current_key is None
+    finally:
+        loader.close()
+
+
+def test_block_stream_fake_capture_epochs_and_single_capture_hit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Back-to-back standalone use_block() captures miss in Capture 2; same capture stays a hit."""
+    from piper_loader._block_stream import _CaptureState
+
+    rt, host, ref, shell, loader = _make_hybrid_capture_loader()
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None and pool._mailbox is not None
+    x = torch.randn(2, 16)
+    epoch_box = [0]
+    orig_get_fake_stats = host.runtime._get_fake_stats
+    modes = (False, True)
+
+    try:
+        for use_native in modes:
+            pool.invalidate_idle_buffers(clear_readers=True)
+            pool._capture_state, pool._capture_epoch = _CaptureState.IDLE, None
+            mb = pool._mailbox
+            assert mb is not None
+            fetch_calls, orig_fetch = [0], mb.fetch_segmented_stage
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    mb,
+                    "fetch_segmented_stage",
+                    lambda *a, _f=orig_fetch, _c=fetch_calls, **kw: (_c.__setitem__(0, _c[0] + 1), _f(*a, **kw))[1],
+                )
+                if not use_native:
+                    mp.setattr(
+                        host.runtime,
+                        "_get_fake_stats",
+                        lambda: {**orig_get_fake_stats(), "capture_epochs": epoch_box[0]},
+                    )
+                epoch_box[0] += 1
+                rt._raw.set_fake_capturing(True)
+                try:
+                    for idx in (0, 1):
+                        with use_block(shell.tail[idx], loader):  # type: ignore[index]
+                            torch.testing.assert_close(shell.tail[idx](x), ref.tail[idx](x))  # type: ignore[index]
+                finally:
+                    rt._raw.set_fake_capturing(False)
+                assert fetch_calls[0] == 2
+
+                epoch_box[0] += 1
+                rt._raw.set_fake_capturing(True)
+                try:
+                    with use_block(shell.tail[1], loader):  # type: ignore[index]
+                        torch.testing.assert_close(shell.tail[1](x), ref.tail[1](x))  # type: ignore[index]
+                    assert fetch_calls[0] == 3
+                    hits_before = loader.block_stats.hits
+                    for blk in stream_blocks((shell.tail[1], shell.tail[0]), loader):  # type: ignore[index]
+                        _ = blk(x)
+                    assert loader.block_stats.hits == hits_before + 1
+                finally:
+                    rt._raw.set_fake_capturing(False)
+    finally:
+        loader.close()
+
+
+def _make_meta_and_concrete_loader() -> tuple[GpuRuntime, HostStore, nn.Module, ModelLoader[nn.Module]]:
+    rt, host = _fake_host(max_pinned_bytes=2 << 20, max_pageable_bytes=0)
+
+    class _MetaAndConcrete(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.head = nn.Linear(16, 16, bias=False)
+            self.blocks = nn.ModuleList([nn.Linear(16, 16, bias=False) for _ in range(3)])
+            self.requires_grad_(False)
+
+    weights = {
+        "head.weight": torch.eye(16, dtype=torch.bfloat16),
+        "blocks.0.weight": torch.randn(16, 16, dtype=torch.bfloat16),
+        "blocks.1.weight": torch.randn(16, 16, dtype=torch.bfloat16),
+        "blocks.2.weight": None,
+    }
+    with torch.device("meta"):
+        shell = _MetaAndConcrete().to(dtype=torch.bfloat16)
+    loader = ModelLoader(
+        shell, weights, store=host, device="cpu", offload_blocks=(shell.blocks,), num_block_buffers=1
+    )
+    loader.load(max_vram_bytes=loader.min_vram_bytes)
+    assert loader.num_resident_blocks == 0 and loader.num_streamed_blocks == 3
+    return rt, host, shell, loader
+
+
+def test_block_stream_capture_guards_and_fast_copy_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Capture guards reject step-boundary mutations; unadapted blocks skip copy context."""
+    rt, _, shell, loader = _make_meta_and_concrete_loader()
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None
+    try:
+        rt._raw.set_fake_capturing(True)
+        try:
+            for fn in (
+                lambda: loader.load(max_vram_bytes=None),
+                lambda: loader.set_adapters([]),
+                loader.unload,
+                loader.close,
+            ):
+                with pytest.raises(RuntimeError, match="during CUDA/HIP Graph capture"):
+                    fn()
+            assert loader.is_loaded and not loader.is_closed
+        finally:
+            rt._raw.set_fake_capturing(False)
+
+        ad_lora = Adapter(
+            {
+                "blocks.2.lora_A.weight": torch.randn(2, 16, dtype=torch.bfloat16),
+                "blocks.2.lora_B.weight": torch.randn(16, 2, dtype=torch.bfloat16),
+            }
+        )
+        loader.set_adapters([ad_lora], [1.0])
+        copy_ctx_calls = [0]
+        orig_enter = pool._enter_copy_context
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                pool,
+                "_enter_copy_context",
+                lambda stream: (copy_ctx_calls.__setitem__(0, copy_ctx_calls[0] + 1), orig_enter(stream))[1],
+            )
+            with use_block(shell.blocks[0], loader):  # type: ignore[index]
+                _ = shell.blocks[0](torch.randn(2, 16, dtype=torch.bfloat16))  # type: ignore[index]
+        assert copy_ctx_calls[0] == 0
+    finally:
+        loader.close()
+
+
+def test_block_stream_synthesized_meta_adapter_keep_alive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Capture retains synthesized LoRA and quantized `values=` tensors for `is_meta` weights."""
+    from piper_kernels.weights import ConvRotInt8Tensor
+
+    rt, _, shell, loader = _make_meta_and_concrete_loader()
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None
+    try:
+        ad_lora = Adapter(
+            {
+                "blocks.2.lora_A.weight": torch.randn(2, 16, dtype=torch.bfloat16),
+                "blocks.2.lora_B.weight": torch.randn(16, 2, dtype=torch.bfloat16),
+            }
+        )
+        q_w = ConvRotInt8Tensor.from_hp(torch.randn(16, 16, dtype=torch.bfloat16), group_size=16)
+        ad_quant = Adapter(values={"blocks.2.weight": q_w})
+        for adapter, expect_quant in ((ad_lora, False), (ad_quant, True)):
+            loader.set_adapters([adapter], [1.0])
+            assert pool._mailbox is not None
+            kept: list[object] = []
+            orig_keep = pool._mailbox.register_keep_alive
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    pool._mailbox,
+                    "register_keep_alive",
+                    lambda objs, _k=kept, _o=orig_keep: (_k.extend(objs), _o(objs))[1],
+                )
+                rt._raw.set_fake_capturing(True)
+                try:
+                    with use_block(shell.blocks[2], loader):  # type: ignore[index]
+                        if expect_quant:
+                            assert any(isinstance(obj, ConvRotInt8Tensor) for obj in kept)
+                        else:
+                            w_ptr = shell.blocks[2].weight.data_ptr()  # type: ignore[index]
+                            assert any(isinstance(o, torch.Tensor) and o.data_ptr() == w_ptr for o in kept)
+                finally:
+                    rt._raw.set_fake_capturing(False)
+    finally:
+        loader.close()
+
+
+def test_block_stream_open_mailbox_rollback_and_unloaded_ticket_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed open_mailbox preserves active_plan; unloaded set_adapters drains tickets."""
+    _, _, shell, loader = _make_meta_and_concrete_loader()
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None
+    try:
+        old_plan = pool.active_plan
+        ad_next = Adapter({"head.weight": torch.ones(16, 16, dtype=torch.bfloat16)})
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                pool,
+                "_register_mailbox_stages",
+                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("injected stage boom")),
+            )
+            with pytest.raises(RuntimeError, match="injected stage boom"):
+                loader.set_adapters([ad_next], [1.0])
+        assert pool.active_plan is old_plan
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                loader._bound.blocks,
+                "_refresh_resident_adapters",
+                lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("root cause refresh fail")),
+            )
+            with pytest.raises(ValueError, match="root cause refresh fail"):
+                loader.set_adapters([ad_next], [1.0])
+        assert pool.has_open_mailbox and pool.active_plan is old_plan
+
+        good_lora = Adapter(
+            {
+                "blocks.1.lora_A.weight": torch.randn(2, 16, dtype=torch.bfloat16),
+                "blocks.1.lora_B.weight": torch.randn(16, 2, dtype=torch.bfloat16),
+            }
+        )
+        loader.set_adapters([good_lora], [1.0])
+        for blk in (shell.blocks[1], shell.blocks[0], shell.blocks[1]):  # type: ignore[index]
+            with use_block(blk, loader):
+                pass
+        assert loader._guard.has_pending_tickets()
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                loader._bound.blocks,
+                "_drain_streams",
+                lambda **_kw: (_ for _ in ()).throw(RuntimeError("transient sync fail")),
+            )
+            with pytest.raises(RuntimeError, match="transient sync fail"):
+                loader.unload()
+        assert not loader.is_loaded and loader._guard.has_pending_tickets()
+        loader.set_adapters([])
+        assert not loader._guard.has_pending_tickets()
+    finally:
+        loader.close()
+
+
+def test_block_stream_capture_stage_error_joins_copy_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mid-capture `_stage_buffer` exception joins forked `copy_stream` onto `compute_stream`."""
+    import contextlib
+
+    rt, _, shell, loader = _make_meta_and_concrete_loader()
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None
+    recorded: list[object] = []
+    waited: list[object] = []
+
+    class _MockStream:
+        def __init__(self, handle: int) -> None:
+            self.cuda_stream = handle
+
+        def wait_event(self, ev: object) -> None:
+            waited.append(ev)
+
+    class _MockEvent:
+        def record(self, stream: object) -> None:
+            recorded.append(stream)
+
+    try:
+        bad_delta = Adapter({"blocks.1.weight": torch.randn(1, 16, 16, dtype=torch.bfloat16)})
+        loader.set_adapters([bad_delta], [1.0])
+        buf = next(iter(pool._buffers_by_layout.values()))[0]
+        mock_copy, mock_compute, mock_ready = _MockStream(55), _MockStream(66), _MockEvent()
+        with monkeypatch.context() as mp:
+            mp.setattr(pool._streams, "_cuda", (mock_copy, _MockEvent()))
+            mp.setattr(buf, "ready_event", mock_ready)
+            mp.setattr(torch.cuda, "current_stream", lambda _dev=None: mock_compute)
+            mp.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+            rt._raw.set_fake_capturing(True)
+            try:
+                with pytest.raises(ValueError, match="would expand target shape"), use_block(
+                    shell.blocks[1], loader  # type: ignore[index]
+                ):
+                    pass
+            finally:
+                rt._raw.set_fake_capturing(False)
+        assert recorded == [mock_copy] and waited == [mock_ready]
+    finally:
+        loader.close()
+
+
+def test_block_stream_resident_prefix_active_scope_and_meta_adapter_mailbox_sizing() -> None:
+    """`has_active_stream()` covers resident prefixes, and `open_mailbox()` sizes meta-only adapter entries."""
+    _, _, _, shell, loader = _make_hybrid_capture_loader()
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None
+    try:
+        # 1. During resident-prefix iteration inside stream_blocks(), has_active_stream() is True.
+        for blk in stream_blocks((shell.prefix[0], shell.tail[0]), loader):  # type: ignore[index]
+            assert pool.has_active_stream()
+            with pytest.raises(RuntimeError, match="while a streamed block is active"):
+                loader.unload()
+            if blk is shell.prefix[0]:  # type: ignore[index]
+                break  # triggers GeneratorExit; must exit stream scope cleanly
+        assert not pool.has_active_stream()
+    finally:
+        loader.close()
+
+    # 2. Offloaded meta block with a large adapter value sizes mailbox segments from adapter entry bytes.
+    _, host = _fake_host(max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+
+    class _MetaAndTiny(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList(
+                [nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False), nn.Linear(256, 256, bias=False)]
+            )
+            self.requires_grad_(False)
+
+    with torch.device("meta"):
+        meta_shell = _MetaAndTiny().to(dtype=torch.float32)
+    with ModelLoader(
+        meta_shell,
+        {
+            "blocks.0.weight": torch.ones(4, 4, dtype=torch.float32),
+            "blocks.1.weight": torch.ones(4, 4, dtype=torch.float32),
+            "blocks.2.weight": None,
+        },
+        store=host,
+        device="cpu",
+        offload_blocks=(meta_shell.blocks,),
+        num_block_buffers=1,
+    ) as meta_loader:
+        meta_loader.load(max_vram_bytes=meta_loader.min_vram_bytes)
+        meta_pool = meta_loader._bound.blocks.stream_pool
+        assert meta_pool is not None and meta_pool.has_open_mailbox
+        assert meta_pool._mailbox_segment_bytes == 64  # base blocks are 4*4*4 = 64B each
+        big_val = torch.randn(256, 256, dtype=torch.float32)  # 262_144 bytes
+        meta_loader.set_adapters([Adapter(values={"blocks.2.weight": big_val})], [1.0])
+        assert meta_pool._mailbox_segment_bytes == big_val.nbytes
 

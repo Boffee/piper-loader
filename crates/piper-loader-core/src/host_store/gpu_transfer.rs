@@ -1,33 +1,35 @@
 //! Layer 3: Main-thread GPU DMA batch executor for [`HostStore`].
 //!
-//! - **Pinned fast path (`AllPinned`):** Submits zero-copy
-//!   `copy_h2d_async` transfers on the hardware DMA engine (zero SM contention) guarded by
-//!   `TicketRing` completion leases.
-//! - **Cold / pageable staging:** Partitions already-pinned targets up front, then stages
-//!   non-pinned targets in `<= 16 MiB` batches (`read_ranges_gpu_api_free` ->
-//!   `admit_or_promote_batch`), launching async pinned H2D for entries that land in pinned RAM
-//!   and synchronized pageable H2D for uncached/pageable entries.
+//! - **Single-lock partition:** `resolve_batch_targets` validates all targets and partitions
+//!   already-pinned hits (with active `EntryReadLease`s) from unpinned targets under one lock.
+//! - **Direct unpublished-span admission (any size):** Cold admitted misses (`<= 16 MiB` or
+//!   `> 16 MiB`) reserve target spans via [`UnpublishedSpanGuard`], scatter-read straight from
+//!   `DirectFileReader` (zero staging double-copy, 1× peak RAM), zero alignment tails, commit
+//!   under one lock, and enqueue H2D DMA.
+//! - **Direct leased pageable H2D:** Non-promoting `Pageable` hits transfer directly from their
+//!   leased `AlignedRegion` span (zero staging copy).
+//! - **Bounded streaming:** Only unadmitted cold misses stage or stream via `<= 16 MiB` chunks.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::HostStore;
-use super::cpu_read::{CpuReadMode, read_ranges_gpu_api_free};
-use super::entry::{CpuReadRange, EntryBacking, EntryId, RegisteredEntry};
-use super::ram_cache::{EntryReadLease, RamTier};
-use super::transfer_guard::{
-    PageableCopy, StreamSynchronizeGuard, TransferContext, copy_h2d_pageable_batch_and_synchronize,
+use super::cpu_read::{copy_host_spans, lower_backing_into_buffer};
+use super::entry::{EntryId, RegisteredEntry};
+use super::ram_cache::{
+    CacheStep, CommittedTransfer, EntryReadLease, RamCache, RamTier, UnpublishedSpanGuard,
 };
+use super::transfer_guard::{
+    HostCopy, HostCopySource, StreamSynchronizeGuard, TransferContext,
+    copy_h2d_host_copies_and_synchronize,
+};
+use crate::direct_io::FileRead;
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::{DeviceGuard, StreamHandle, validate_gpu_range};
 
-/// Maximum consecutive pinned hits grouped under one lock acquisition, one
-/// `DeviceGuard`, and one `TicketRing::stamp` during batched H2D transfers.
 pub(super) const MAX_PINNED_DMA_BATCH: usize = 64;
-/// Staging chunk size for cold/pageable main-thread uploads (matches the 16 MiB `io_uring`
-/// ring budget for full sequential NVMe saturation without a permanent bounce ring).
 const STAGE_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 
-/// One validated GPU destination target.
 #[derive(Clone, Copy)]
 struct GpuTarget {
     id: EntryId,
@@ -35,7 +37,27 @@ struct GpuTarget {
     size_bytes: usize,
 }
 
-/// One pinned host -> GPU copy descriptor guarded by a live `EntryReadLease`.
+impl GpuTarget {
+    #[inline]
+    fn pinned_copy(self, source_host: *const u8) -> PinnedCopy {
+        PinnedCopy {
+            id: self.id,
+            destination_gpu_pointer: self.destination_gpu_pointer,
+            source_host,
+            size_bytes: self.size_bytes,
+        }
+    }
+
+    #[inline]
+    fn host_copy(self, source: HostCopySource) -> HostCopy {
+        HostCopy {
+            source,
+            destination_gpu_pointer: self.destination_gpu_pointer,
+            size_bytes: self.size_bytes,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PinnedCopy {
     id: EntryId,
@@ -44,18 +66,37 @@ struct PinnedCopy {
     size_bytes: usize,
 }
 
-enum ResolvedBatch<'a> {
-    Empty,
-    AllPinned(Vec<PinnedCopy>, Vec<EntryReadLease<'a>>),
-    Targets(Vec<GpuTarget>),
+#[derive(Default)]
+struct PinnedBatch<'a> {
+    copies: Vec<PinnedCopy>,
+    leases: Vec<EntryReadLease<'a>>,
 }
 
-/// RAII guard tying pinned `EntryReadLease` lifetimes to `StreamSynchronizeGuard`.
-///
-/// On `Err` or unwind, synchronizes `stream` before releasing any remaining leases; if fallback
-/// stream synchronization fails, leaks remaining leases (`active_readers > 0`) so `HostStore`
-/// never evicts or frees pinned spans while GPU DMA may still read them.
+impl<'a> PinnedBatch<'a> {
+    fn push(
+        &mut self,
+        cache: &'a parking_lot::Mutex<RamCache>,
+        guard: &mut RamCache,
+        target: GpuTarget,
+        source_host: *const u8,
+    ) {
+        self.leases
+            .push(EntryReadLease::acquire(cache, guard, target.id));
+        self.copies.push(target.pinned_copy(source_host));
+    }
+}
+
+#[derive(Default)]
+struct PreparedWave<'a> {
+    promoted: PinnedBatch<'a>,
+    pageable_hits: Vec<(GpuTarget, *const u8, EntryReadLease<'a>)>,
+    reserved_cold: Vec<(UnpublishedSpanGuard<'a>, Vec<GpuTarget>)>,
+    unadmitted_cold: Vec<(GpuTarget, RegisteredEntry)>,
+}
+
+/// RAII guard tying pinned `EntryReadLease` lifetimes to `StreamSynchronizeGuard` (leak-over-UAF).
 struct PinnedBatchGuard<'a> {
+    cache: &'a parking_lot::Mutex<RamCache>,
     leases: Vec<EntryReadLease<'a>>,
     synchronize: StreamSynchronizeGuard<'a>,
 }
@@ -63,36 +104,30 @@ struct PinnedBatchGuard<'a> {
 impl Drop for PinnedBatchGuard<'_> {
     fn drop(&mut self) {
         if !self.synchronize.synchronize_if_armed() {
-            std::mem::forget(std::mem::take(&mut self.leases));
+            EntryReadLease::leak_all(self.cache, &mut self.leases);
         }
     }
 }
 
-impl HostStore {
-    /// Transfer `entry_id` asynchronously into GPU address `destination_gpu_pointer` on `stream`.
-    ///
-    /// # Safety
-    /// `destination_gpu_pointer` must be a valid writable GPU buffer of at least
-    /// `get_entry_bytes(id)` bytes on `device_id` (or the active device when `device_id` is
-    /// `None`) until the returned ticket completes, and `stream` must belong to that device.
-    #[cfg(test)]
-    pub(super) unsafe fn transfer_to_gpu(
-        &self,
-        id: EntryId,
-        destination_gpu_pointer: usize,
-        stream: StreamHandle,
-        device_id: Option<i32>,
-    ) -> Result<u64> {
-        // SAFETY: Preconditions forwarded directly from caller.
-        unsafe { self.transfer_batch_to_gpu(&[id], &[destination_gpu_pointer], stream, device_id) }
+#[inline]
+fn record_wave_ticket(
+    ticket: u64,
+    max_ticket: &mut u64,
+    synchronize_guard: &mut StreamSynchronizeGuard<'_>,
+) {
+    if ticket != 0 {
+        synchronize_guard.arm();
+        *max_ticket = (*max_ticket).max(ticket);
     }
+}
 
+impl HostStore {
     /// Enqueue GPU transfers for every `(entry_id, destination_gpu_pointer)` pair in one call.
     ///
     /// # Safety
     /// Each `destination_gpu_pointers[i]` must be a valid writable GPU buffer for
-    /// `get_entry_bytes(id)` bytes on `device_id` (or the active device when `device_id` is
-    /// `None`) until the returned ticket completes, and `stream` must belong to that device.
+    /// `get_entry_bytes(id)` bytes on `device_id` (or active device when `None`) until the
+    /// returned ticket completes, and `stream` must belong to that device.
     pub unsafe fn transfer_batch_to_gpu(
         &self,
         entry_ids: &[EntryId],
@@ -101,7 +136,7 @@ impl HostStore {
         device_id: Option<i32>,
     ) -> Result<u64> {
         // SAFETY: Preconditions forwarded directly from caller.
-        let ticket = unsafe {
+        Ok(unsafe {
             self.transfer_batch_to_gpu_checked(
                 entry_ids,
                 destination_gpu_pointers,
@@ -110,16 +145,12 @@ impl HostStore {
                 None,
                 false,
             )?
-        };
-        Ok(ticket.unwrap_or(0))
+        }
+        .unwrap_or(0))
     }
 
     /// Same as [`Self::transfer_batch_to_gpu`], additionally reporting fallback stream-sync
-    /// failures through `synchronize_failed` so callers can retain `HostStore` alive.
-    ///
-    /// When `pinned_only` is `true`, skips `Prefetcher::wait_for_in_flight` and returns `Ok(None)`
-    /// without touching stats, issuing I/O, or syncing streams if any non-empty entry is cold,
-    /// in-flight, or pageable.
+    /// failures through `synchronize_failed` and supporting zero-I/O `pinned_only` fast checks.
     ///
     /// # Safety
     /// Same preconditions as [`Self::transfer_batch_to_gpu`].
@@ -146,411 +177,441 @@ impl HostStore {
         if !pinned_only {
             self.prefetcher.wait_for_in_flight(entry_ids);
         }
-        let resolved = self.resolve_batch_targets(entry_ids, destination_gpu_pointers)?;
-        match resolved {
-            ResolvedBatch::Empty => Ok(Some(0)),
-            ResolvedBatch::Targets(_) if pinned_only => Ok(None),
-            ResolvedBatch::AllPinned(copies, leases) => {
-                let ticket_ring = self.get_ticket_ring(Some(device))?;
-                let context = TransferContext::with_synchronize_failed(
-                    stream,
-                    &ticket_ring,
-                    synchronize_failed,
-                );
-                // SAFETY: Every `PinnedCopy` passed `validate_gpu_range` and is guarded by a
-                // live `EntryReadLease` in `leases`.
-                unsafe { self.submit_pinned_h2d_batch(&copies, leases, context) }.map(Some)
-            }
-            ResolvedBatch::Targets(targets) => {
-                let ticket_ring = self.get_ticket_ring(Some(device))?;
-                let context = TransferContext::with_synchronize_failed(
-                    stream,
-                    &ticket_ring,
-                    synchronize_failed,
-                );
-                let _device_guard = DeviceGuard::enter(self.runtime.as_ref(), device)?;
-                // SAFETY: Every `GpuTarget` in `targets` passed `validate_gpu_range` and targets
-                // caller's live writable GPU allocation on `device`.
-                unsafe { self.run_gpu_targets(&targets, context) }.map(Some)
-            }
+        let Some((pinned, unpinned_targets)) =
+            self.resolve_batch_targets(entry_ids, destination_gpu_pointers, pinned_only)?
+        else {
+            return Ok(None);
+        };
+        if pinned.copies.is_empty() && unpinned_targets.is_empty() {
+            return Ok(Some(0));
         }
+        let ticket_ring = self.get_ticket_ring(Some(device))?;
+        let context =
+            TransferContext::with_synchronize_failed(stream, &ticket_ring, synchronize_failed);
+        if unpinned_targets.is_empty() {
+            // SAFETY: Every `PinnedCopy` passed `validate_gpu_range` and is leased in `pinned`.
+            return unsafe { self.submit_pinned_h2d_batch(pinned, context) }.map(Some);
+        }
+        let _device_guard = DeviceGuard::enter(self.runtime.as_ref(), device)?;
+        // SAFETY: Every target passed `validate_gpu_range` on `device`.
+        unsafe { self.run_gpu_targets(pinned, &unpinned_targets, context) }.map(Some)
     }
 
-    /// Validate all `(entry_id, destination_gpu_pointer)` pairs under one `cache.lock()`.
-    ///
-    /// When every non-empty target is already in pinned RAM, immediately acquires
-    /// `EntryReadLease`s under the same lock acquisition, avoiding both a second lock round-trip
-    /// and any race with concurrent eviction.
+    /// Validate all targets and partition pinned hits (with leases) from unpinned targets in
+    /// one `cache.lock()`. Errors and `pinned_only` misses leave cache state untouched.
     fn resolve_batch_targets(
         &self,
         entry_ids: &[EntryId],
         destination_gpu_pointers: &[usize],
-    ) -> Result<ResolvedBatch<'_>> {
-        let mut resolved = Vec::with_capacity(entry_ids.len());
-        let mut all_pinned = true;
-        let mut guard = self.cache.lock();
-        for (&id, &destination_gpu_pointer) in entry_ids.iter().zip(destination_gpu_pointers) {
-            let size_bytes = guard.get_entry_bytes(id)?;
-            if size_bytes == 0 {
-                continue;
+        pinned_only: bool,
+    ) -> Result<Option<(PinnedBatch<'_>, Vec<GpuTarget>)>> {
+        // Declared outside `cache.lock()` so panic unwinds release the mutex before dropping leases.
+        let mut pinned = PinnedBatch::default();
+        let mut unpinned = Vec::new();
+        {
+            let mut validated = Vec::with_capacity(entry_ids.len());
+            let mut all_pinned = true;
+            let mut guard = self.cache.lock();
+            for (&id, &destination_gpu_pointer) in entry_ids.iter().zip(destination_gpu_pointers) {
+                let size_bytes = guard.get_entry_bytes(id)?;
+                if size_bytes == 0 {
+                    continue;
+                }
+                validate_gpu_range(destination_gpu_pointer, size_bytes)?;
+                let is_pinned = guard.is_pinned_cached(id);
+                all_pinned &= is_pinned;
+                validated.push((
+                    GpuTarget {
+                        id,
+                        destination_gpu_pointer,
+                        size_bytes,
+                    },
+                    is_pinned,
+                ));
             }
-            validate_gpu_range(destination_gpu_pointer, size_bytes)?;
-            all_pinned &= guard.is_pinned_cached(id);
-            resolved.push(GpuTarget {
-                id,
-                destination_gpu_pointer,
-                size_bytes,
-            });
-        }
-        if resolved.is_empty() {
-            return Ok(ResolvedBatch::Empty);
-        }
-        if all_pinned {
-            let mut copies = Vec::with_capacity(resolved.len());
-            let mut leases = Vec::with_capacity(resolved.len());
-            for target in &resolved {
-                let source_host = guard
-                    .lookup_pinned_hit(target.id, target.size_bytes)
-                    .expect("checked pinned under the same cache lock");
-                leases.push(EntryReadLease::acquire(&self.cache, &mut guard, target.id));
-                copies.push(PinnedCopy {
-                    id: target.id,
-                    destination_gpu_pointer: target.destination_gpu_pointer,
-                    source_host,
-                    size_bytes: target.size_bytes,
-                });
+            if pinned_only && !all_pinned {
+                return Ok(None);
             }
-            return Ok(ResolvedBatch::AllPinned(copies, leases));
+            for (target, is_pinned) in validated {
+                if is_pinned {
+                    let ptr = guard
+                        .lookup_pinned_hit(target.id, target.size_bytes)
+                        .expect("checked pinned under same lock");
+                    pinned.push(&self.cache, &mut guard, target, ptr);
+                } else {
+                    unpinned.push(target);
+                }
+            }
         }
-        Ok(ResolvedBatch::Targets(resolved))
+        Ok(Some((pinned, unpinned)))
     }
 
     unsafe fn run_gpu_targets(
         &self,
-        targets: &[GpuTarget],
+        initial_pinned: PinnedBatch<'_>,
+        pending: &[GpuTarget],
         context: TransferContext<'_>,
     ) -> Result<u64> {
         let mut synchronize_guard = context.synchronize_guard();
-        let mut last_ticket = 0u64;
-
-        // Partition already-pinned hits under one lock so async pinned DMA starts immediately
-        // and overlaps with subsequent NVMe reads for non-pinned targets.
-        let mut initial_pinned: Vec<PinnedCopy> = Vec::with_capacity(targets.len());
-        let mut initial_leases: Vec<EntryReadLease<'_>> = Vec::with_capacity(targets.len());
-        let mut pending: Vec<GpuTarget> = Vec::with_capacity(targets.len());
-        {
-            let mut guard = self.cache.lock();
-            for &target in targets {
-                if let Some(source_host) = guard.lookup_pinned_hit(target.id, target.size_bytes) {
-                    initial_leases.push(EntryReadLease::acquire(
-                        &self.cache,
-                        &mut guard,
-                        target.id,
-                    ));
-                    initial_pinned.push(PinnedCopy {
-                        id: target.id,
-                        destination_gpu_pointer: target.destination_gpu_pointer,
-                        source_host,
-                        size_bytes: target.size_bytes,
-                    });
-                } else {
-                    pending.push(target);
-                }
-            }
-        }
-        if !initial_pinned.is_empty() {
-            // SAFETY: Every `PinnedCopy` targets caller's validated GPU buffer and is guarded by
-            // its matching `EntryReadLease` in `initial_leases`.
-            let ticket =
-                unsafe { self.submit_pinned_h2d_batch(&initial_pinned, initial_leases, context)? };
-            if ticket != 0 {
-                synchronize_guard.arm();
-                last_ticket = last_ticket.max(ticket);
-            }
+        let mut max_ticket = 0u64;
+        if !initial_pinned.copies.is_empty() {
+            // SAFETY: Every `PinnedCopy` targets caller's validated GPU buffer and is leased.
+            let ticket = unsafe { self.submit_pinned_h2d_batch(initial_pinned, context)? };
+            record_wave_ticket(ticket, &mut max_ticket, &mut synchronize_guard);
         }
 
-        let mut staging: Vec<u8> = Vec::new();
-        let mut read_ranges: Vec<CpuReadRange> = Vec::new();
+        let mut staging = Vec::new();
         let mut index = 0usize;
         while index < pending.len() {
-            let first = pending[index];
-            if first.size_bytes > STAGE_CHUNK_BYTES {
-                // SAFETY: `first.destination_gpu_pointer` is valid for `first.size_bytes` bytes.
-                let ticket =
-                    unsafe { self.transfer_oversized_entry(first, &mut staging, context)? };
-                if ticket != 0 {
-                    synchronize_guard.arm();
-                    last_ticket = last_ticket.max(ticket);
-                }
-                index += 1;
-                continue;
-            }
-
-            read_ranges.clear();
-            let mut cursor = 0usize;
-            let mut count = 0usize;
+            let (mut wave_bytes, mut count) = (0usize, 0usize);
             while index + count < pending.len() {
-                let target = pending[index + count];
-                if target.size_bytes > STAGE_CHUNK_BYTES
-                    || (count > 0 && cursor.saturating_add(target.size_bytes) > STAGE_CHUNK_BYTES)
+                let size = pending[index + count].size_bytes;
+                if count > 0
+                    && (size > STAGE_CHUNK_BYTES
+                        || wave_bytes.saturating_add(size) > STAGE_CHUNK_BYTES)
                 {
                     break;
                 }
-                read_ranges.push(CpuReadRange {
-                    id: target.id,
-                    source_offset: 0,
-                    destination_offset: cursor,
-                    size_bytes: target.size_bytes,
-                });
-                cursor += target.size_bytes;
+                wave_bytes = wave_bytes.saturating_add(size);
                 count += 1;
-            }
-
-            if staging.len() < cursor {
-                staging.resize(cursor, 0);
-            }
-            let batch_slice = &mut staging[..cursor];
-            read_ranges_gpu_api_free(
-                &self.cache,
-                &self.reader,
-                batch_slice,
-                &read_ranges,
-                CpuReadMode::CountStatsOnly,
-            )?;
-
-            let entries: Vec<(EntryId, Option<&[u8]>)> = read_ranges
-                .iter()
-                .map(|range| {
-                    (
-                        range.id,
-                        Some(
-                            &batch_slice[range.destination_offset
-                                ..range.destination_offset + range.size_bytes],
-                        ),
-                    )
-                })
-                .collect();
-            let mut admit_cursor = 0usize;
-            self.with_cache_pinned_allocation(|guard, allow_new_pinned| {
-                guard.admit_or_promote_batch(&entries, &mut admit_cursor, allow_new_pinned)
-            })?;
-
-            // Split the staged batch into zero-copy pinned H2D (entries admitted/promoted above)
-            // and synchronous pageable H2D (uncached/pageable entries). Pre-reserve before locking
-            // `self.cache` so pushing `EntryReadLease` never allocates under the mutex.
-            let mut pinned_copies: Vec<PinnedCopy> = Vec::with_capacity(count);
-            let mut pinned_leases: Vec<EntryReadLease<'_>> = Vec::with_capacity(count);
-            let mut pageable_copies: Vec<PageableCopy> = Vec::with_capacity(count);
-            {
-                let mut guard = self.cache.lock();
-                for (target, range) in pending[index..index + count].iter().zip(&read_ranges) {
-                    if let Some((RamTier::Pinned, source_host)) =
-                        guard.lookup_any_cached(target.id, false)
-                    {
-                        pinned_leases.push(EntryReadLease::acquire(
-                            &self.cache,
-                            &mut guard,
-                            target.id,
-                        ));
-                        pinned_copies.push(PinnedCopy {
-                            id: target.id,
-                            destination_gpu_pointer: target.destination_gpu_pointer,
-                            source_host,
-                            size_bytes: target.size_bytes,
-                        });
-                    } else {
-                        pageable_copies.push(PageableCopy {
-                            source_offset: range.destination_offset,
-                            destination_gpu_pointer: target.destination_gpu_pointer,
-                            size_bytes: target.size_bytes,
-                        });
-                    }
+                if size > STAGE_CHUNK_BYTES {
+                    break;
                 }
             }
-
-            if !pinned_copies.is_empty() {
-                // SAFETY: Every `PinnedCopy` targets caller's validated GPU buffer and is guarded
-                // by its matching `EntryReadLease` in `pinned_leases`.
-                let ticket = unsafe {
-                    self.submit_pinned_h2d_batch(&pinned_copies, pinned_leases, context)?
-                };
-                if ticket != 0 {
-                    synchronize_guard.arm();
-                    last_ticket = last_ticket.max(ticket);
-                }
-            }
-            if !pageable_copies.is_empty() {
-                // SAFETY: Every `PageableCopy` is in-bounds of `staging[..cursor]` and targets
-                // caller's validated GPU buffer on `context.ticket_ring`'s device; on sync
-                // failure or unwind, `staging` is leaked rather than UAF'd.
-                let ticket = unsafe {
-                    copy_h2d_pageable_batch_and_synchronize(
-                        &mut staging,
-                        |buffer| &buffer[..cursor],
-                        |buffer| std::mem::forget(std::mem::take(buffer)),
-                        &pageable_copies,
-                        context,
-                    )?
-                };
-                if ticket != 0 {
-                    synchronize_guard.arm();
-                    last_ticket = last_ticket.max(ticket);
-                }
-            }
+            // SAFETY: Every target in wave passed `validate_gpu_range` on bound device.
+            let ticket = unsafe {
+                self.execute_unpinned_wave(&pending[index..index + count], &mut staging, context)?
+            };
+            record_wave_ticket(ticket, &mut max_ticket, &mut synchronize_guard);
             index += count;
         }
-
         synchronize_guard.disarm();
-        Ok(last_ticket)
+        Ok(max_ticket)
     }
 
-    /// Transfer a single entry larger than `STAGE_CHUNK_BYTES`, avoiding a full host allocation
-    /// when already cached or uncached-streaming.
-    unsafe fn transfer_oversized_entry(
+    fn prepare_unpinned_wave(&self, wave: &[GpuTarget]) -> Result<PreparedWave<'_>> {
+        let mut batch_ids: Vec<EntryId> = wave.iter().map(|t| t.id).collect();
+        batch_ids.sort_unstable();
+        batch_ids.dedup();
+
+        // Declared outside `with_cache_pinned_allocation` so mutex drops BEFORE RAII guards.
+        let mut prepared = PreparedWave::default();
+        let (mut cursor, mut recorded_up_to) = (0usize, 0usize);
+
+        self.with_cache_pinned_allocation(|guard, allow_new_pinned| {
+            while cursor < wave.len() {
+                let target = wave[cursor];
+                if cursor >= recorded_up_to {
+                    guard.record_access(target.id, target.size_bytes);
+                    recorded_up_to = cursor + 1;
+                }
+                if let Some((_, targets)) = prepared
+                    .reserved_cold
+                    .iter_mut()
+                    .find(|(span_guard, _)| span_guard.span().id == target.id)
+                {
+                    targets.push(target);
+                    cursor += 1;
+                    continue;
+                }
+                match guard.lookup_any_cached(target.id, false) {
+                    Some((RamTier::Pinned, ptr)) => {
+                        guard.record_stats(1, 0, 0);
+                        prepared.promoted.push(&self.cache, guard, target, ptr);
+                    }
+                    Some((RamTier::Pageable, ptr)) => {
+                        let freq = guard.get_frequency(target.id);
+                        match guard.promote_pageable_to_pinned(
+                            target.id,
+                            freq,
+                            allow_new_pinned,
+                            true,
+                            &batch_ids,
+                        )? {
+                            CacheStep::NeedPinnedChunk(cap) => {
+                                return Ok(CacheStep::NeedPinnedChunk(cap));
+                            }
+                            CacheStep::Done(Some(pinned_ptr)) => {
+                                guard.record_stats(0, 1, 0);
+                                prepared
+                                    .promoted
+                                    .push(&self.cache, guard, target, pinned_ptr);
+                            }
+                            CacheStep::Done(None) => {
+                                let live_ptr = guard
+                                    .lookup_any_cached(target.id, true)
+                                    .map_or(ptr, |(_, p)| p);
+                                guard.record_stats(0, 1, 0);
+                                let lease = EntryReadLease::acquire(&self.cache, guard, target.id);
+                                prepared.pageable_hits.push((target, live_ptr, lease));
+                            }
+                        }
+                    }
+                    None => match guard.reserve_transfer_span(
+                        target.id,
+                        allow_new_pinned,
+                        &batch_ids,
+                    )? {
+                        CacheStep::NeedPinnedChunk(cap) => {
+                            return Ok(CacheStep::NeedPinnedChunk(cap));
+                        }
+                        CacheStep::Done(Some(span)) => {
+                            prepared
+                                .reserved_cold
+                                .push((UnpublishedSpanGuard::new(&self.cache, span), vec![target]));
+                        }
+                        CacheStep::Done(None) => {
+                            prepared
+                                .unadmitted_cold
+                                .push((target, guard.get_backing(target.id)?));
+                        }
+                    },
+                }
+                cursor += 1;
+            }
+            Ok(CacheStep::Done(()))
+        })?;
+        Ok(prepared)
+    }
+
+    fn read_reserved_cold(
         &self,
-        target: GpuTarget,
+        reserved_cold: &mut [(UnpublishedSpanGuard<'_>, Vec<GpuTarget>)],
+    ) -> Result<()> {
+        if reserved_cold.is_empty() {
+            return Ok(());
+        }
+        let registered: Vec<RegisteredEntry> = reserved_cold
+            .iter()
+            .map(|(g, _)| g.span().registered.clone())
+            .collect();
+        let mut buffers: Vec<&mut [u8]> = reserved_cold
+            .iter_mut()
+            // SAFETY: Each `UnpublishedSpanGuard` owns a distinct disjoint RAM span.
+            .map(|(g, _)| unsafe { g.get_mut_slice() })
+            .collect();
+        let mut file_reads: Vec<FileRead<'_>> = Vec::new();
+        for (buf_idx, (reg, buf)) in registered.iter().zip(buffers.iter_mut()).enumerate() {
+            let mut mem_copies = Vec::new();
+            lower_backing_into_buffer(
+                reg,
+                0,
+                buf_idx,
+                buf,
+                0,
+                buf.len(),
+                &mut mem_copies,
+                &mut file_reads,
+            )?;
+            if !mem_copies.is_empty() {
+                // SAFETY: `registered` outlives copy; normalized fields are disjoint.
+                unsafe { copy_host_spans(buf, &mem_copies) };
+            }
+        }
+        if !file_reads.is_empty() {
+            self.reader
+                .read_scatter_buffers(&mut buffers, &file_reads)?;
+        }
+        for (g, _) in reserved_cold.iter() {
+            g.span().zero_alignment_tail();
+        }
+        Ok(())
+    }
+
+    fn stage_unadmitted_wave<'a>(
+        &'a self,
+        unadmitted_cold: Vec<(GpuTarget, RegisteredEntry)>,
+        staging: &mut Vec<u8>,
+        host_copies: &mut Vec<HostCopy>,
+        host_leases: &mut Vec<EntryReadLease<'a>>,
+        host_memory_arcs: &mut Vec<Arc<[u8]>>,
+    ) -> Result<(usize, Vec<(GpuTarget, RegisteredEntry)>)> {
+        if unadmitted_cold.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        // Re-check `RamCache` first: if a duplicate cold `EntryId` crossed the `DiskAdaptive`
+        // threshold later in the same wave (and committed in Step 3), read directly from RAM
+        // instead of issuing a second disk read.
+        let mut remaining_cold = Vec::with_capacity(unadmitted_cold.len());
+        {
+            let mut guard = self.cache.lock();
+            for (target, reg) in unadmitted_cold {
+                if let Some((_, ptr)) = guard.lookup_any_cached(target.id, false) {
+                    host_leases.push(EntryReadLease::acquire(&self.cache, &mut guard, target.id));
+                    host_copies.push(target.host_copy(HostCopySource::Direct(ptr)));
+                } else {
+                    remaining_cold.push((target, reg));
+                }
+            }
+        }
+        let (mut staged_small, mut streaming_cold) = (Vec::new(), Vec::new());
+        let (mut staged_bytes, mut reads) = (0usize, 0u64);
+        for (target, reg) in remaining_cold {
+            if let Some(bytes) = reg.get_single_memory() {
+                host_copies.push(target.host_copy(HostCopySource::Direct(bytes.as_ptr())));
+                host_memory_arcs.push(Arc::clone(bytes));
+                reads += 1;
+            } else if target.size_bytes <= STAGE_CHUNK_BYTES {
+                staged_small.push((target, reg, staged_bytes));
+                staged_bytes += target.size_bytes;
+                reads += 1;
+            } else {
+                streaming_cold.push((target, reg));
+            }
+        }
+        if !staged_small.is_empty() {
+            if staging.len() < staged_bytes {
+                staging.resize(staged_bytes, 0);
+            }
+            let slice = &mut staging[..staged_bytes];
+            let (mut mem_copies, mut file_reads) = (Vec::new(), Vec::new());
+            for (target, reg, offset) in &staged_small {
+                lower_backing_into_buffer(
+                    reg,
+                    0,
+                    0,
+                    slice,
+                    *offset,
+                    target.size_bytes,
+                    &mut mem_copies,
+                    &mut file_reads,
+                )?;
+                host_copies.push(target.host_copy(HostCopySource::Staging(*offset)));
+            }
+            if !mem_copies.is_empty() {
+                // SAFETY: `staged_small` owns `RegisteredEntry`s and destination offsets are disjoint.
+                unsafe { copy_host_spans(slice, &mem_copies) };
+            }
+            if !file_reads.is_empty() {
+                self.reader.read_scatter_ranges(slice, &file_reads)?;
+            }
+        }
+        if reads > 0 {
+            self.cache.lock().record_stats(0, 0, reads);
+        }
+        Ok((staged_bytes, streaming_cold))
+    }
+
+    unsafe fn execute_unpinned_wave(
+        &self,
+        wave: &[GpuTarget],
         staging: &mut Vec<u8>,
         context: TransferContext<'_>,
     ) -> Result<u64> {
-        let (registered, initial_tier) = {
-            let mut guard = self.cache.lock();
-            let registered = guard.get_backing(target.id)?;
-            guard.record_access(target.id, target.size_bytes);
-            let tier = guard.lookup_any_cached(target.id, false).map(|(t, _)| t);
-            (registered, tier)
-        };
-        if initial_tier == Some(RamTier::Pageable) {
-            let mut cursor = 0usize;
-            self.with_cache_pinned_allocation(|guard, allow_new_pinned| {
-                guard.admit_or_promote_batch(&[(target.id, None)], &mut cursor, allow_new_pinned)
-            })?;
-        }
-        if initial_tier.is_some() {
-            let cached = {
-                let mut guard = self.cache.lock();
-                guard
-                    .lookup_any_cached(target.id, true)
-                    .map(|(tier, pointer)| {
-                        match initial_tier {
-                            Some(RamTier::Pinned) => guard.record_stats(1, 0, 0),
-                            Some(RamTier::Pageable) => guard.record_stats(0, 1, 0),
-                            None => {}
-                        }
-                        (
-                            tier,
-                            pointer,
-                            EntryReadLease::acquire(&self.cache, &mut guard, target.id),
-                        )
-                    })
-            };
-            if let Some((tier, pointer, lease)) = cached {
-                return match tier {
-                    RamTier::Pinned => {
-                        let copy = PinnedCopy {
-                            id: target.id,
-                            destination_gpu_pointer: target.destination_gpu_pointer,
-                            source_host: pointer,
-                            size_bytes: target.size_bytes,
-                        };
-                        // SAFETY: `destination_gpu_pointer` is valid per caller contract and
-                        // `lease` protects `pointer`.
-                        unsafe { self.submit_pinned_h2d_batch(&[copy], vec![lease], context) }
-                    }
-                    RamTier::Pageable => {
-                        let copy = [PageableCopy {
-                            source_offset: 0,
-                            destination_gpu_pointer: target.destination_gpu_pointer,
-                            size_bytes: target.size_bytes,
-                        }];
-                        // SAFETY: `lease` holds `active_readers > 0`, protecting `pointer` for
-                        // `target.size_bytes` bytes; on sync failure or unwind, `lease` is leaked.
-                        unsafe {
-                            copy_h2d_pageable_batch_and_synchronize(
-                                lease,
-                                |_| std::slice::from_raw_parts(pointer, target.size_bytes),
-                                std::mem::forget,
-                                &copy,
-                                context,
-                            )
-                        }
-                    }
-                };
-            }
-        }
-        if !self
-            .cache
-            .lock()
-            .should_admit_miss(target.id, target.size_bytes, true, true)?
-        {
-            // SAFETY: `target.destination_gpu_pointer` is valid for `target.size_bytes` bytes.
-            return unsafe {
-                self.stream_uncached_to_gpu(
-                    &registered,
-                    target.destination_gpu_pointer,
-                    staging,
-                    STAGE_CHUNK_BYTES,
-                    context,
-                )
-            };
+        let mut prepared = self.prepare_unpinned_wave(wave)?;
+        let mut synchronize_guard = context.synchronize_guard();
+        let mut max_ticket = 0u64;
+
+        // 1. Launch promoted pinned H2D immediately to overlap DMA with NVMe reads below.
+        if !prepared.promoted.copies.is_empty() {
+            // SAFETY: Every `PinnedCopy` is leased in `prepared.promoted`.
+            let ticket = unsafe { self.submit_pinned_h2d_batch(prepared.promoted, context)? };
+            record_wave_ticket(ticket, &mut max_ticket, &mut synchronize_guard);
         }
 
-        #[allow(clippy::slow_vector_initialization)]
-        let mut full = Vec::new();
-        if full.try_reserve_exact(target.size_bytes).is_err() {
+        // 2. Scatter-read admitted cold misses directly into their unpublished spans.
+        self.read_reserved_cold(&mut prepared.reserved_cold)?;
+
+        // 3. Batch-commit populated spans under ONE lock and merge with leased pageable hits.
+        let mut committed_pinned = PinnedBatch::default();
+        let mut host_copies = Vec::with_capacity(prepared.pageable_hits.len() + wave.len());
+        let mut host_leases = Vec::with_capacity(prepared.pageable_hits.len());
+        let mut host_unpublished = Vec::new();
+        for (target, ptr, lease) in prepared.pageable_hits {
+            host_leases.push(lease);
+            host_copies.push(target.host_copy(HostCopySource::Direct(ptr)));
+        }
+        let reserved_cold = prepared.reserved_cold;
+        if !reserved_cold.is_empty() {
+            // Iterator lives outside `cache.lock()` so unwinds release the mutex before dropping spans.
+            let mut iter = reserved_cold.into_iter();
+            let mut guard = self.cache.lock();
+            for (span_guard, targets) in &mut iter {
+                match guard.commit_unpublished_for_transfer(&self.cache, span_guard.take()) {
+                    CommittedTransfer::Pinned { source_host, lease } => {
+                        let mut first = Some(lease);
+                        for target in targets {
+                            committed_pinned
+                                .leases
+                                .push(first.take().unwrap_or_else(|| {
+                                    EntryReadLease::acquire(&self.cache, &mut guard, target.id)
+                                }));
+                            committed_pinned
+                                .copies
+                                .push(target.pinned_copy(source_host));
+                        }
+                    }
+                    CommittedTransfer::Pageable { source_host, lease } => {
+                        host_leases.push(lease);
+                        for target in targets {
+                            host_copies.push(target.host_copy(HostCopySource::Direct(source_host)));
+                        }
+                    }
+                    CommittedTransfer::Unpublished(fallback) => {
+                        let src = fallback.span().destination as *const u8;
+                        host_unpublished.push(fallback);
+                        for target in targets {
+                            host_copies.push(target.host_copy(HostCopySource::Direct(src)));
+                        }
+                    }
+                }
+            }
+        }
+        if !committed_pinned.copies.is_empty() {
+            // SAFETY: Every `PinnedCopy` is leased in `committed_pinned`.
+            let ticket = unsafe { self.submit_pinned_h2d_batch(committed_pinned, context)? };
+            record_wave_ticket(ticket, &mut max_ticket, &mut synchronize_guard);
+        }
+
+        // 4. Stage only small unadmitted non-memory misses and submit one synchronous H2D batch.
+        let mut host_memory_arcs = Vec::new();
+        let (staged_bytes, streaming_cold) = self.stage_unadmitted_wave(
+            prepared.unadmitted_cold,
+            staging,
+            &mut host_copies,
+            &mut host_leases,
+            &mut host_memory_arcs,
+        )?;
+        if !host_copies.is_empty() {
+            let owners = (
+                host_leases,
+                host_unpublished,
+                host_memory_arcs,
+                &mut *staging,
+            );
+            // SAFETY: Every `Direct` pointer is guarded by `owners`; every `Staging` offset lies
+            // inside `owners.3[..staged_bytes]`.
+            let ticket = unsafe {
+                copy_h2d_host_copies_and_synchronize(
+                    owners,
+                    |o| &o.3[..staged_bytes],
+                    |(mut leases, unpublished, arcs, buf)| {
+                        EntryReadLease::leak_all(&self.cache, &mut leases);
+                        std::mem::forget((unpublished, arcs, std::mem::take(buf)));
+                    },
+                    &host_copies,
+                    context,
+                )?
+            };
+            record_wave_ticket(ticket, &mut max_ticket, &mut synchronize_guard);
+        }
+
+        // 5. Stream any oversized (> 16 MiB) unadmitted cold misses in bounded 16 MiB chunks.
+        for (target, reg) in streaming_cold {
             // SAFETY: `target.destination_gpu_pointer` is valid for `target.size_bytes` bytes.
-            return unsafe {
+            let ticket = unsafe {
                 self.stream_uncached_to_gpu(
-                    &registered,
+                    &reg,
                     target.destination_gpu_pointer,
                     staging,
                     STAGE_CHUNK_BYTES,
                     context,
-                )
+                )?
             };
+            record_wave_ticket(ticket, &mut max_ticket, &mut synchronize_guard);
         }
-        full.resize(target.size_bytes, 0);
-        self.read_backing_range_into(&registered, 0, &mut full)?;
-        let mut cursor = 0usize;
-        self.with_cache_pinned_allocation(|guard, allow_new_pinned| {
-            guard.admit_or_promote_batch(&[(target.id, Some(&full))], &mut cursor, allow_new_pinned)
-        })?;
-        let pinned_dma = {
-            let mut guard = self.cache.lock();
-            guard.record_stats(0, 0, 1);
-            match guard.lookup_any_cached(target.id, false) {
-                Some((RamTier::Pinned, source_host)) => Some((
-                    PinnedCopy {
-                        id: target.id,
-                        destination_gpu_pointer: target.destination_gpu_pointer,
-                        source_host,
-                        size_bytes: target.size_bytes,
-                    },
-                    EntryReadLease::acquire(&self.cache, &mut guard, target.id),
-                )),
-                _ => None,
-            }
-        };
-        if let Some((copy, lease)) = pinned_dma {
-            // SAFETY: `copy.destination_gpu_pointer` is valid per caller contract and `lease`
-            // protects `source_host`.
-            return unsafe { self.submit_pinned_h2d_batch(&[copy], vec![lease], context) };
-        }
-        let copy = [PageableCopy {
-            source_offset: 0,
-            destination_gpu_pointer: target.destination_gpu_pointer,
-            size_bytes: full.len(),
-        }];
-        // SAFETY: `target.destination_gpu_pointer` is valid for `full.len()` bytes; `full` is
-        // leaked on fallback sync failure or unwind rather than UAF'd.
-        unsafe {
-            copy_h2d_pageable_batch_and_synchronize(
-                full,
-                |buffer| buffer.as_slice(),
-                std::mem::forget,
-                &copy,
-                context,
-            )
-        }
+        synchronize_guard.disarm();
+        Ok(max_ticket)
     }
 
     pub(super) unsafe fn stream_uncached_to_gpu(
@@ -562,19 +623,19 @@ impl HostStore {
         context: TransferContext<'_>,
     ) -> Result<u64> {
         self.cache.lock().record_stats(0, 0, 1);
-        if let EntryBacking::Memory(bytes) = &registered.backing {
-            let copy = [PageableCopy {
-                source_offset: 0,
+        if let Some(bytes) = registered.get_single_memory() {
+            let copy = [HostCopy {
+                source: HostCopySource::Staging(0),
                 destination_gpu_pointer,
                 size_bytes: bytes.len(),
             }];
-            // SAFETY: `destination_gpu_pointer` is valid for `bytes.len()` bytes; on fallback
-            // sync failure or unwind, an `Arc` clone is leaked so the backing `Vec` stays live.
+            // SAFETY: `destination_gpu_pointer` is valid for `bytes.len()` bytes; `Arc` leaked on
+            // fallback sync failure rather than UAF'd.
             return unsafe {
-                copy_h2d_pageable_batch_and_synchronize(
-                    bytes,
-                    |buffer| buffer.as_slice(),
-                    |buffer| std::mem::forget(std::sync::Arc::clone(buffer)),
+                copy_h2d_host_copies_and_synchronize(
+                    Arc::clone(bytes),
+                    |buf| buf.as_ref(),
+                    std::mem::forget,
                     &copy,
                     context,
                 )
@@ -585,68 +646,59 @@ impl HostStore {
         if staging.len() < chunk_bytes {
             staging.resize(chunk_bytes, 0);
         }
-        let mut position = 0usize;
-        let mut last_ticket = 0u64;
+        let (mut position, mut max_ticket) = (0usize, 0u64);
         while position < total_bytes {
             let take = (total_bytes - position).min(chunk_bytes);
             self.read_backing_range_into(registered, position, &mut staging[..take])?;
-            let copy = [PageableCopy {
-                source_offset: 0,
+            let copy = [HostCopy {
+                source: HostCopySource::Staging(0),
                 destination_gpu_pointer: destination_gpu_pointer + position,
                 size_bytes: take,
             }];
             // SAFETY: `[destination_gpu_pointer + position .. +take)` lies inside caller's
-            // validated GPU buffer; on fallback sync failure or unwind, `staging` is leaked.
+            // validated GPU buffer; `staging` is leaked on fallback sync failure.
             let ticket = unsafe {
-                copy_h2d_pageable_batch_and_synchronize(
+                copy_h2d_host_copies_and_synchronize(
                     &mut *staging,
-                    |buffer| &buffer[..take],
-                    |buffer| std::mem::forget(std::mem::take(buffer)),
+                    |buf| &buf[..take],
+                    |buf| std::mem::forget(std::mem::take(buf)),
                     &copy,
                     context,
                 )?
             };
-            last_ticket = last_ticket.max(ticket);
+            max_ticket = max_ticket.max(ticket);
             position += take;
         }
-        Ok(last_ticket)
+        Ok(max_ticket)
     }
 
-    /// Submit zero-copy pinned H2D copies in chunks of `MAX_PINNED_DMA_BATCH` (one
-    /// `TicketRing::stamp` per chunk), then attach completion leases and release `leases`.
-    ///
-    /// `HostStore.cache` is never held across H2D DMA or `TicketRing::stamp`. Local declaration
-    /// order (`_device_guard` -> `batch_guard` -> `guard`) guarantees LIFO unwind drops `guard`
-    /// (unlocks `cache`), then `batch_guard` (synchronizes `stream`, leaking remaining `leases`
-    /// if fallback sync fails, or releasing `active_readers` if sync succeeds), then
-    /// `_device_guard`, preventing both premature lease release and deadlock.
+    /// Submit zero-copy pinned H2D copies in chunks of `MAX_PINNED_DMA_BATCH`, attach completion
+    /// leases, and release `EntryReadLease`s (leak-over-UAF on sync failure).
     ///
     /// # Safety
-    /// Every `PinnedCopy` must target a valid writable GPU buffer on `context.ticket_ring`'s bound
-    /// device (disjoint from `HostStore` chunks) and have a matching `EntryReadLease` in `leases`.
+    /// Every `PinnedCopy` targets a valid writable GPU buffer on `context.ticket_ring`'s bound
+    /// device and has a matching `EntryReadLease` in `batch.leases`.
     unsafe fn submit_pinned_h2d_batch(
         &self,
-        copies: &[PinnedCopy],
-        leases: Vec<EntryReadLease<'_>>,
+        batch: PinnedBatch<'_>,
         context: TransferContext<'_>,
     ) -> Result<u64> {
-        debug_assert_eq!(copies.len(), leases.len());
-        if copies.is_empty() {
+        debug_assert_eq!(batch.copies.len(), batch.leases.len());
+        if batch.copies.is_empty() {
             return Ok(0);
         }
         let _device_guard =
             DeviceGuard::enter(self.runtime.as_ref(), context.ticket_ring.device_id())?;
         let mut batch_guard = PinnedBatchGuard {
-            leases,
+            cache: &self.cache,
+            leases: batch.leases,
             synchronize: context.synchronize_guard(),
         };
-        let mut last_ticket = 0u64;
-        for chunk in copies.chunks(MAX_PINNED_DMA_BATCH) {
+        let mut max_ticket = 0u64;
+        for chunk in batch.copies.chunks(MAX_PINNED_DMA_BATCH) {
             for copy in chunk {
-                // SAFETY: Caller guarantees `copy.destination_gpu_pointer` is a valid writable
-                // GPU buffer disjoint from `HostStore` chunks, `copy.source_host` is protected
-                // by `batch_guard.leases` (`active_readers > 0`), and `batch_guard` synchronizes
-                // `stream` (or leaks remaining `leases` on sync failure) before releasing them.
+                // SAFETY: `destination_gpu_pointer` is valid per caller contract; `source_host`
+                // is protected by `batch_guard.leases` until synced or leaked.
                 unsafe {
                     self.runtime.copy_h2d_async(
                         copy.destination_gpu_pointer,
@@ -666,9 +718,9 @@ impl HostStore {
                 lease.release_locked(&mut guard);
             }
             drop(guard);
-            last_ticket = last_ticket.max(ticket);
+            max_ticket = max_ticket.max(ticket);
         }
         batch_guard.synchronize.disarm();
-        Ok(last_ticket)
+        Ok(max_ticket)
     }
 }

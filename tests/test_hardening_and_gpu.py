@@ -511,7 +511,7 @@ def test_transfer_to_gpu_validates_dst_and_model_loader_resets_budget() -> None:
     with pytest.raises(ValueError, match="gradients"):
         host._read_cpu_region([wid], grad_dst, [0])
 
-    undersized_dst = torch.empty((2, 4), dtype=torch.float32)
+    undersized_dst = torch.zeros((2, 4), dtype=torch.float32)
     with pytest.raises(ValueError, match="exceeds buffer length"):
         host._read_cpu_region([wid], undersized_dst, [0])
 
@@ -599,46 +599,63 @@ def test_quantized_weight_spec_active_type_and_inference_mode_probe() -> None:
     with torch.inference_mode():
         reg = register_quantized(host, spec)
     assert reg.resolved_active_type is _Active
+    assert reg.needs_transcode is True
     assert reg.vram_bytes == 32
 
 
-def test_copy_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
-    from piper_loader._safetensors import _copy_bytes_to_cpu_tensor as bytes_to_cpu_tensor
-    from piper_loader._staging import MailboxHandle
+def test_read_cpu_copy_host_bytes_and_pointer_bounds(tmp_path: Path) -> None:
+    from piper_loader import _core
     from piper_loader.host_store import copy_tensor_bytes as tensor_to_bytes
 
-    for dtype, shape in (
-        (torch.uint8, (0,)),
-        (torch.bfloat16, (4, 8)),
-        (torch.float32, (3, 5)),
-        (torch.int64, (2, 2)),
-    ):
-        src = (
-            torch.empty(shape, dtype=dtype)
-            if 0 in shape
-            else torch.arange(int(torch.tensor(shape).prod().item())).to(dtype).reshape(shape)
-        )
-        raw = tensor_to_bytes(src)
-        with torch.inference_mode():
-            out = bytes_to_cpu_tensor(raw, dtype=dtype, shape=shape)
-        assert not out.is_inference()
-        assert out.dtype == dtype and tuple(out.shape) == shape
-        assert torch.equal(out, src)
+    cases = [
+        ("empty", torch.empty((0,), dtype=torch.uint8)),
+        ("bf16", torch.arange(32).to(torch.bfloat16).reshape(4, 8)),
+        ("f32", torch.arange(15).to(torch.float32).reshape(3, 5)),
+        ("i64", torch.arange(4).to(torch.int64).reshape(2, 2)),
+    ]
+    ckpt = tmp_path / "read_cpu_dtypes.safetensors"
+    save_file(dict(cases), ckpt)
+    idx = SafetensorsIndex.open(ckpt)
 
-    with pytest.raises(ValueError, match="does not match"):
-        bytes_to_cpu_tensor(b"\x00\x01", dtype=torch.float32, shape=(1,))
-    with pytest.raises(TypeError, match="expects bytes"):
-        bytes_to_cpu_tensor("abcd", dtype=torch.uint8, shape=(4,))  # type: ignore[arg-type]
+    for name, src in cases:
+        with torch.inference_mode():
+            out = idx[name].read_cpu()
+        assert not out.is_inference()
+        assert out.dtype == src.dtype and tuple(out.shape) == tuple(src.shape)
+        assert torch.equal(out, src)
+        assert len(tensor_to_bytes(src)) == src.nbytes
+
+    sliced = torch.arange(16, dtype=torch.int32)[4:10]
+    assert len(tensor_to_bytes(sliced)) == sliced.nbytes
+    with pytest.raises(ValueError, match="non-null"):
+        _core.copy_host_bytes(0, 16)
+    with pytest.raises(ValueError, match="isize::MAX"):
+        _core.copy_host_bytes(4096, 1 << 63)
+
+    f32_ft = idx["f32"]
+    with pytest.raises(ValueError, match="non-null"):
+        f32_ft._raw.read_into_pointer(0, f32_ft.nbytes)
+    with pytest.raises(ValueError, match="isize::MAX"):
+        f32_ft._raw.read_into_pointer(4096, 1 << 63)
+    short_buf = torch.zeros((4,), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="destination byte length"):
+        f32_ft._raw.read_into_pointer(int(short_buf.data_ptr()), int(short_buf.nbytes))
+
+
+def test_host_store_validation_fake_stats_and_mailbox_close_leak_over_uaf() -> None:
+    from piper_loader._staging import MailboxHandle
 
     rt, host = _fake_stack()
-    # _read_cpu_tensor rejects short/oversized weights instead of returning zero-padded tails.
     wid_empty = host._register(torch.empty((0,), dtype=torch.uint8))
     wid_short = host._register(torch.arange(4, dtype=torch.uint8))
     with pytest.raises(ValueError, match="does not match"):
         host._read_cpu_tensor(wid_empty, dtype=torch.float32, shape=(1,))
     with pytest.raises(ValueError, match="does not match"):
         host._read_cpu_tensor(wid_short, dtype=torch.float32, shape=(2,))
-    # Fake runtime rejects CUDA device specs to prevent CPU copy onto VRAM pointers.
+    with pytest.raises(ValueError, match="non-null"):
+        host._raw.register_packed_record(64, [], [(0, 0, 16)])
+    with pytest.raises(ValueError, match="isize::MAX"):
+        host._raw.register_packed_record(64, [], [(0, 4096, 1 << 63)])
     with pytest.raises(ValueError, match="fake runtime"):
         host._transfer_batch_to_gpu([], [], stream=1, device="cuda:0")
     with pytest.raises(ValueError, match="fake runtime"):
@@ -647,7 +664,10 @@ def test_copy_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
     with pytest.raises(ValueError, match="fake HostStore"):
         ModelLoader(m, {"weight": torch.zeros(4, 4)}, store=host, device="cuda:0")
 
-    # MailboxHandle.close() enforces leak-over-UAF on synchronize_device failure and marks closed.
+    fake_stats = rt._get_fake_stats()
+    for required_key in ("event_queries", "host_register_calls", "host_unregister_calls"):
+        assert required_key in fake_stats
+
     mb = MailboxHandle(
         host.runtime,
         torch.device("cpu"),
@@ -666,6 +686,222 @@ def test_copy_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
         rt._raw.set_fake_fail_device_synchronize(False)
     mb.close()
     assert not mb.is_open
+
+
+def test_fused_transfer_entry_guard_drain_and_multistream_clear() -> None:
+    import gc
+    import weakref
+
+    rt, host = _fake_stack()
+    _, other_host = _fake_stack()
+    src = torch.arange(16, dtype=torch.float32)
+    wid = host._register(src)
+
+    other_guard = other_host._create_guard(torch.device("cpu"))
+    dst = torch.empty_like(src)
+    with pytest.raises(ValueError, match="does not belong"):
+        host._transfer_batch_to_gpu([wid], [int(dst.data_ptr())], stream=1, guard=other_guard)
+    with pytest.raises(ValueError, match="requires a guard"):
+        host._transfer_batch_to_gpu([wid], [int(dst.data_ptr())], stream=1, keep_alive=(dst,))
+
+    guard = host._create_guard(torch.device("cpu"))
+    assert not hasattr(guard, "record_ticket")
+    assert not hasattr(guard, "clear_ticket")
+    assert not hasattr(guard, "collect_pending_tickets")
+
+    queries_before = rt._get_fake_stats()["event_queries"]
+    ticket_sync = host._transfer_batch_to_gpu(
+        [wid], [int(dst.data_ptr())], stream=1, guard=guard, keep_alive=(dst,), synchronize=True
+    )
+    assert ticket_sync == 0
+    assert torch.equal(dst, src)
+    assert not guard.has_pending_tickets()
+    assert rt._get_fake_stats()["event_queries"] > queries_before
+
+    class _Holder:
+        pass
+
+    # Fused async transfer atomically retains keep_alive until drain_tickets() completes.
+    holder_fused = _Holder()
+    ref_fused = weakref.ref(holder_fused)
+    dst_fused = torch.empty_like(src)
+    tk_fused = host._transfer_batch_to_gpu(
+        [wid], [int(dst_fused.data_ptr())], stream=10, guard=guard, keep_alive=(holder_fused, dst_fused)
+    )
+    assert tk_fused > 0 and guard.has_pending_tickets()
+    del holder_fused
+    gc.collect()
+    assert ref_fused() is not None
+    guard.drain_tickets()
+    gc.collect()
+    assert not guard.has_pending_tickets() and ref_fused() is None
+    assert torch.equal(dst_fused, src)
+
+
+def test_entry_guard_multistream_completion_and_watermark_pruning() -> None:
+    import gc
+    import weakref
+
+    class _Holder:
+        pass
+
+    _, host = _fake_stack()
+    src_a = torch.arange(16, dtype=torch.float32)
+    src_b = src_a + 100.0
+    src_c = src_a + 200.0
+    wid_a, wid_b, wid_c = host._register(src_a), host._register(src_b), host._register(src_c)
+    guard = host._create_guard(torch.device("cpu"))
+
+    # Multi-stream completion: syncing stream 10 via fused synchronize=True frees stream 10's
+    # retained keep_alive immediately while unrelated stream 20 stays pending.
+    holder_a, holder_b, holder_c = _Holder(), _Holder(), _Holder()
+    ref_a, ref_b, ref_c = weakref.ref(holder_a), weakref.ref(holder_b), weakref.ref(holder_c)
+    dst_a, dst_b, dst_c = torch.empty_like(src_a), torch.empty_like(src_b), torch.empty_like(src_c)
+    tk_a = host._transfer_batch_to_gpu(
+        [wid_a], [int(dst_a.data_ptr())], stream=10, guard=guard, keep_alive=(holder_a, dst_a)
+    )
+    tk_b = host._transfer_batch_to_gpu(
+        [wid_b], [int(dst_b.data_ptr())], stream=20, guard=guard, keep_alive=(holder_b, dst_b)
+    )
+    assert tk_b > tk_a > 0
+    del holder_a, holder_b
+    gc.collect()
+    assert ref_a() is not None and ref_b() is not None
+
+    # Completing stream 10 synchronously releases stream 10 only; stream 20 remains retained.
+    assert (
+        host._transfer_batch_to_gpu(
+            [wid_a], [int(dst_a.data_ptr())], stream=10, guard=guard, keep_alive=(dst_a,), synchronize=True
+        )
+        == 0
+    )
+    gc.collect()
+    assert ref_a() is None and ref_b() is not None and guard.has_pending_tickets()
+
+    # Watermark-based pruning: once tk_b completes on the store, the next fused async transfer
+    # on stream 30 reclaims stream 20's completed retention while keeping stream 30 retained.
+    host._synchronize_ticket(tk_b)
+    tk_c = host._transfer_batch_to_gpu(
+        [wid_c], [int(dst_c.data_ptr())], stream=30, guard=guard, keep_alive=(holder_c, dst_c)
+    )
+    assert tk_c > tk_b
+    del holder_c
+    gc.collect()
+    assert ref_b() is None and ref_c() is not None and guard.has_pending_tickets()
+
+    guard.drain_tickets()
+    gc.collect()
+    assert ref_c() is None and not guard.has_pending_tickets()
+    assert torch.equal(dst_a, src_a) and torch.equal(dst_b, src_b) and torch.equal(dst_c, src_c)
+
+
+def test_entry_guard_rejects_invalid_and_mismatched_device_id() -> None:
+    from piper_loader import _core
+
+    _, host = _fake_stack()
+    src = torch.arange(16, dtype=torch.float32)
+    wid = host._register(src)
+
+    with pytest.raises(ValueError, match="device_id"):
+        _core.EntryGuard(host._raw, -1)
+
+    # A guard bound to device 1 must reject transfers whose device_id=None resolves to device 0.
+    guard_dev1 = _core.EntryGuard(host._raw, 1)
+    dst = torch.empty_like(src)
+    with pytest.raises(ValueError, match="device_id"):
+        host._raw.transfer_batch_to_gpu([wid], [int(dst.data_ptr())], 10, None, False, guard_dev1, [dst], False)
+    assert not guard_dev1.has_pending_tickets()
+
+
+def test_entry_guard_multidevice_drain_drop_and_watermark_isolation() -> None:
+    import gc
+    import weakref
+
+    from piper_loader import _core
+
+    class _Holder:
+        pass
+
+    rt, host = _fake_stack()
+    src_a, src_b = torch.arange(16, dtype=torch.float32), torch.arange(16, dtype=torch.float32) + 10.0
+    wid_a, wid_b = host._register(src_a), host._register(src_b)
+
+    # Unbound guard (device_id=None) tracks tickets per resolved device: syncing device 0 must
+    # not prune device 1's pending ticket, and drain_tickets() must sync device 1's TicketRing.
+    guard_any = _core.EntryGuard(host._raw, None)
+    holder_dev0, holder_dev1 = _Holder(), _Holder()
+    ref_dev0, ref_dev1 = weakref.ref(holder_dev0), weakref.ref(holder_dev1)
+    dst_dev0, dst_dev1, dst_dev0_next = torch.empty_like(src_a), torch.empty_like(src_b), torch.empty_like(src_a)
+
+    tk_dev1 = host._raw.transfer_batch_to_gpu(
+        [wid_b], [int(dst_dev1.data_ptr())], 10, 1, False, guard_any, [holder_dev1, dst_dev1], False
+    )
+    tk_dev0 = host._raw.transfer_batch_to_gpu(
+        [wid_a], [int(dst_dev0.data_ptr())], 10, 0, False, guard_any, [holder_dev0, dst_dev0], False
+    )
+    assert tk_dev1 and tk_dev0
+    del holder_dev0, holder_dev1
+    gc.collect()
+    assert ref_dev0() is not None and ref_dev1() is not None
+
+    host._raw.synchronize_ticket(tk_dev0, 0)
+    tk_dev0_next = host._raw.transfer_batch_to_gpu(
+        [wid_a], [int(dst_dev0_next.data_ptr())], 20, 0, False, guard_any, [dst_dev0_next], False
+    )
+    assert tk_dev0_next and tk_dev0_next > tk_dev0
+    gc.collect()
+    assert ref_dev0() is None and ref_dev1() is not None
+
+    host._raw.synchronize_ticket(tk_dev0_next, 0)
+    queries_before = rt._raw.get_fake_stats()["event_queries"]
+    guard_any.drain_tickets()
+    gc.collect()
+    assert rt._raw.get_fake_stats()["event_queries"] == queries_before + 1
+    assert ref_dev1() is None and not guard_any.has_pending_tickets()
+    assert torch.equal(dst_dev0, src_a) and torch.equal(dst_dev1, src_b)
+
+    # Dropping an unbound guard with pending device-1 DMA must also synchronize device 1's ring.
+    guard_drop = _core.EntryGuard(host._raw, None)
+    holder_drop = _Holder()
+    ref_drop = weakref.ref(holder_drop)
+    dst_drop = torch.empty_like(src_b)
+    tk_drop = host._raw.transfer_batch_to_gpu(
+        [wid_b], [int(dst_drop.data_ptr())], 30, 1, False, guard_drop, [holder_drop, dst_drop], False
+    )
+    assert tk_drop and tk_drop > tk_dev1
+    del holder_drop
+    gc.collect()
+    assert ref_drop() is not None
+    drop_queries_before = rt._raw.get_fake_stats()["event_queries"]
+    del guard_drop
+    gc.collect()
+    assert rt._raw.get_fake_stats()["event_queries"] == drop_queries_before + 1
+    assert ref_drop() is None and torch.equal(dst_drop, src_b)
+
+
+def test_row_store_gather_packed_i64_rejects_overlap_and_misaligned_indices(tmp_path: Path) -> None:
+    from piper_loader import _core
+
+    table = torch.arange(32, dtype=torch.int64).reshape(8, 4)
+    ckpt = tmp_path / "row_overlap.safetensors"
+    save_file({"t": table}, ckpt)
+    ft = SafetensorsIndex.open(ckpt)["t"]
+    rs = _core.RowStore([[ft._raw]], False, 0)
+    try:
+        buf = torch.tensor([0, 2, 0, 0, 0, 0, 0, 0], dtype=torch.int64)
+        ptr = int(buf.data_ptr())
+        with pytest.raises(ValueError, match="overlap"):
+            rs.gather_packed_i64(0, ptr, 2, ptr, int(buf.nbytes), [0])
+        with pytest.raises(ValueError, match="overlap"):
+            rs.gather_packed_i64(0, ptr, 2, ptr + 8, 64, [0])
+        with pytest.raises(ValueError, match="8-byte aligned"):
+            rs.gather_packed_i64(0, ptr + 1, 2, ptr + 64, 64, [0])
+        ids_ok = torch.tensor([3, 1], dtype=torch.int64)
+        out_ok = torch.zeros((2, 4), dtype=torch.int64)
+        rs.gather_packed_i64(0, int(ids_ok.data_ptr()), 2, int(out_ok.data_ptr()), int(out_ok.nbytes), [0])
+        assert torch.equal(out_ok, table[ids_ok])
+    finally:
+        rs.close()
 
 
 @GPU
@@ -717,21 +953,117 @@ def test_gpu_lazy_streams_not_allocated_for_all_resident_load(
         num_block_buffers=1,
     )
     # Before load(), blocks allocate no copy stream and offload_tables never allocates one.
-    assert loader._blocks._streams.copy is None
-    assert not hasattr(loader._table_loader, "_streams")
+    assert loader._bound.blocks._streams.copy is None
+    assert not hasattr(loader._bound.table_loader, "_streams")
 
     # With max_vram_bytes=None, blocks stay resident (no copy stream) while offload_tables
     # stays offloaded on the caller's single compute stream (still zero side streams).
     loader.load(max_vram_bytes=None)
     assert loader.is_offloaded and loader.num_streamed_blocks == 0
-    assert loader._blocks._streams.copy is None
-    assert not hasattr(loader._table_loader, "_streams")
+    assert loader._bound.blocks._streams.copy is None
+    assert not hasattr(loader._bound.table_loader, "_streams")
 
     # Shrinking to min_vram_bytes lazily creates the blocks copy stream, and reloading back stays clean.
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     assert loader.is_offloaded and loader.num_streamed_blocks == 3
-    assert loader._blocks._streams.copy is not None
-    assert not hasattr(loader._table_loader, "_streams")
+    assert loader._bound.blocks._streams.copy is not None
+    assert not hasattr(loader._bound.table_loader, "_streams")
     loader.load(max_vram_bytes=None)
     assert loader.is_offloaded and loader.num_streamed_blocks == 0
     loader.close()
+
+
+def test_quantized_weight_spec_immutability_and_mixed_merge_dim_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`QuantizedWeightSpec` freezes `storage`/`metadata` and mixed checkpoint merges validate `dim` before disk I/O."""
+    from piper_kernels.weights import ConvRotInt8Tensor
+
+    from piper_loader import QuantizedWeightSpec, cat_checkpoint_values, stack_checkpoint_values
+
+    qw = ConvRotInt8Tensor.from_hp(torch.randn(16, 16, dtype=torch.bfloat16), group_size=16)
+    raw_storage, raw_meta = qw.as_storage()
+    caller_storage = dict(raw_storage)
+    caller_meta = dict(raw_meta)
+    spec = QuantizedWeightSpec(ConvRotInt8Tensor, caller_storage, caller_meta)
+    orig_shape, orig_dtype = spec.shape, spec.dtype
+
+    # Mutating caller dicts post-init must not affect the frozen spec; direct item assignment fails.
+    caller_storage.clear()
+    caller_meta["mutated"] = True
+    assert set(spec.storage.keys()) == set(raw_storage.keys())
+    assert "mutated" not in spec.metadata
+    assert (spec.shape, spec.dtype) == (orig_shape, orig_dtype)
+    with pytest.raises(TypeError):
+        spec.storage["extra"] = torch.zeros(1)  # type: ignore[index]
+    with pytest.raises(TypeError):
+        spec.metadata["extra"] = 1  # type: ignore[index]
+
+    # Mixed [FileTensor, Tensor] with invalid dim must fail BEFORE calling FileTensor.read_cpu().
+    ckpt = tmp_path / "merge_dim.safetensors"
+    save_file({"a": torch.randn(4, 4)}, ckpt)
+    ft = SafetensorsIndex.open(ckpt)["a"]
+    reads = 0
+    orig_read_cpu = ft.read_cpu
+
+    def _spy_read_cpu(*args: object, **kwargs: object) -> torch.Tensor:
+        nonlocal reads
+        reads += 1
+        return orig_read_cpu(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ft, "read_cpu", _spy_read_cpu)
+    with pytest.raises(IndexError):
+        cat_checkpoint_values([ft, torch.zeros(4, 4)], dim=5)
+    with pytest.raises(IndexError):
+        stack_checkpoint_values([ft, torch.zeros(4, 4)], dim=5)
+    assert reads == 0
+
+
+def test_host_store_create_guard_normalizes_unindexed_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`HostStore._create_guard` resolves unindexed `torch.device('cuda')` to a concrete device index."""
+    import piper_loader.host_store as hs_mod
+
+    _, host = _fake_stack()
+    seen_device_ids: list[int | None] = []
+    orig_guard = hs_mod._core.EntryGuard
+
+    def _capture_guard(raw_store: object, device_id: int | None = None) -> object:
+        seen_device_ids.append(device_id)
+        return orig_guard(raw_store, device_id)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(hs_mod._core, "EntryGuard", _capture_guard)
+    _ = host._create_guard(torch.device("cuda"))
+    _ = host._create_guard(torch.device("cpu"))
+    assert seen_device_ids[0] is not None and isinstance(seen_device_ids[0], int)
+    assert seen_device_ids[1] is None
+
+
+def test_entry_guard_watermark_pruning_after_unpinned_and_synced_transfers() -> None:
+    """Host-synced unpinned transfer and explicit synchronize_ticket prune EntryGuard immediately."""
+    rt, host = _fake_stack(max_pinned_bytes=0, max_pageable_bytes=64 * 1024)
+    src = torch.arange(32, dtype=torch.float32)
+    wid = host._register(src)
+    guard = host._create_guard(torch.device("cpu"))
+    guard.track_entries([wid])
+    dst = torch.zeros_like(src)
+
+    # 1. Host-synchronized unpinned transfer (max_pinned_bytes=0) with synchronize=False:
+    #    ticket already completed on host -> EntryGuard must not retain pending state or block unregister.
+    host._transfer_batch_to_gpu([wid], [int(dst.data_ptr())], stream=1, device="cpu", guard=guard, synchronize=False)
+    assert torch.equal(dst, src)
+    assert not guard.has_pending_tickets()
+    guard.unregister_entries([wid])
+
+    # 2. Pinned async transfer followed by explicit store._synchronize_ticket():
+    #    EntryGuard must prune completed watermarks before rejecting unregister_entries().
+    host.set_budgets(64 * 1024, 0)
+    wid2 = host._register(src)
+    guard.track_entries([wid2])
+    # Warm into pinned tier first, then issue async pinned transfer.
+    host._transfer_batch_to_gpu([wid2], [int(dst.data_ptr())], stream=1, device="cpu", synchronize=True)
+    tk = host._transfer_batch_to_gpu(
+        [wid2], [int(dst.data_ptr())], stream=1, device="cpu", guard=guard, synchronize=False
+    )
+    host._synchronize_ticket(tk, device="cpu")
+    assert not guard.has_pending_tickets()
+    guard.unregister_entries([wid2])

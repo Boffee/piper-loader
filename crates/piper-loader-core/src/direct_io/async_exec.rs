@@ -1,6 +1,5 @@
 use std::borrow::Borrow;
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 
@@ -13,9 +12,11 @@ use super::os::{
     DIRECT_ALIGNMENT, DIRECT_ALIGNMENT_U64, OpenedShardFile, read_direct_some,
     read_positional_exact,
 };
+#[cfg(debug_assertions)]
+use super::plan::validate_disjoint_ranges;
 use super::plan::{
     AsyncBatchOutcome, DIRECT_ASYNC_OPERATION_BYTES, ROW_ASYNC_OPERATION_BYTES, ReadOperation,
-    ReadSpan, scatter_copy_pointer, validate_disjoint_ranges,
+    ReadSpan, scatter_copy_pointer,
 };
 use crate::error::{LoaderError, Result};
 use crate::io_pool::{IoPool, SendMutPointer, WorkerScratch};
@@ -95,26 +96,27 @@ pub(super) fn has_shared_direct_ring() -> bool {
         .is_some()
 }
 
-/// Execute one `ReadOperation` synchronously into `base_pointer` using `O_DIRECT` when active,
+/// Execute one `ReadOperation` synchronously into `base_pointers` using `O_DIRECT` when active,
 /// falling back to buffered `read_positional_exact` on short/failed direct reads.
 ///
 /// # Safety
 /// Caller must verify every span in `operation_spans` targets a strictly disjoint, in-bounds
-/// byte range of the live destination buffer rooted at `base_pointer`.
+/// byte range of the live destination buffer rooted at `base_pointers[span.destination_index]`.
 unsafe fn read_single_operation_pointer(
     file: &OpenedShardFile,
     operation: ReadOperation,
     operation_spans: &[ReadSpan],
-    base_pointer: SendMutPointer,
+    base_pointers: &[SendMutPointer],
     scratch: &mut WorkerScratch,
 ) -> Result<()> {
     if operation_spans.is_empty() {
         return Ok(());
     }
 
-    if file.primary_is_direct.load(Ordering::Acquire) {
+    if let Some(direct) = file.direct_file() {
         // Zero-bounce direct fast path for a single 4 KiB-aligned span.
         if let [span] = operation_spans {
+            let base_pointer = base_pointers[span.destination_index as usize];
             // SAFETY: Caller verified `[span.destination_offset..+span.size_bytes)` is disjoint & in bounds.
             let destination_slice = unsafe {
                 std::slice::from_raw_parts_mut(
@@ -126,7 +128,7 @@ unsafe fn read_single_operation_pointer(
             if ((destination_slice.as_ptr() as usize) & mask) == 0
                 && (span.offset & (DIRECT_ALIGNMENT_U64 - 1)) == 0
                 && (span.size_bytes & mask) == 0
-                && read_positional_exact(&file.primary, span.offset, destination_slice).is_ok()
+                && read_positional_exact(direct, span.offset, destination_slice).is_ok()
             {
                 return Ok(());
             }
@@ -136,13 +138,13 @@ unsafe fn read_single_operation_pointer(
 
         let stage = scratch.prepare_bounce_mut(operation.aligned_bytes)?;
         if let Ok(got) = read_direct_some(
-            &file.primary,
-            file.fingerprint.size_bytes,
+            direct,
+            file.fingerprint().size_bytes,
             operation.aligned_start,
             stage,
         ) {
             let valid_limit = usize::try_from(
-                file.fingerprint
+                file.fingerprint()
                     .size_bytes
                     .saturating_sub(operation.aligned_start),
             )
@@ -154,7 +156,7 @@ unsafe fn read_single_operation_pointer(
                         stage,
                         operation.aligned_start,
                         operation_spans,
-                        base_pointer,
+                        base_pointers,
                     );
                 }
                 return Ok(());
@@ -163,10 +165,11 @@ unsafe fn read_single_operation_pointer(
         let _ = file.get_or_open_buffered_fallback()?;
     }
 
-    let active_file = file.fallback.get().unwrap_or(&file.primary);
+    let active_file = file.buffered_file();
     // Avoid bouncing small-count buffered reads through `WorkerScratch`.
     if operation_spans.len() <= BUFFERED_DIRECT_MAX_SPANS {
         for span in operation_spans {
+            let base_pointer = base_pointers[span.destination_index as usize];
             // SAFETY: Caller verified disjoint in-bounds destination slices.
             let destination_slice = unsafe {
                 std::slice::from_raw_parts_mut(
@@ -193,12 +196,18 @@ unsafe fn read_single_operation_pointer(
     let buffer = scratch.prepare_bounce_mut(span_bytes)?;
     read_positional_exact(active_file, span_start, buffer)?;
     // SAFETY: Caller verified disjoint in-bounds destination slices.
-    unsafe { scatter_copy_pointer(buffer, span_start, operation_spans, base_pointer) };
+    unsafe { scatter_copy_pointer(buffer, span_start, operation_spans, base_pointers) };
     Ok(())
 }
 
 fn validate_span_ranges(spans: &[ReadSpan], destination_bytes: usize) -> Result<()> {
     for span in spans {
+        if span.destination_index != 0 {
+            return Err(LoaderError::InvalidArgument(format!(
+                "span destination_index {} out of bounds for single buffer",
+                span.destination_index
+            )));
+        }
         let end = span
             .destination_offset
             .checked_add(span.size_bytes)
@@ -215,33 +224,32 @@ fn validate_span_ranges(spans: &[ReadSpan], destination_bytes: usize) -> Result<
     Ok(())
 }
 
-fn validate_disjoint_span_destinations(spans: &[ReadSpan]) -> Result<()> {
-    if spans.len() > 1 {
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        ranges
-            .try_reserve_exact(spans.len())
-            .map_err(|_| LoaderError::InvalidArgument("offset check allocation failed".into()))?;
-        for span in spans {
-            let end = span
-                .destination_offset
-                .checked_add(span.size_bytes)
-                .ok_or_else(|| {
-                    LoaderError::InvalidArgument("span destination offset overflowed".into())
-                })?;
-            if span.size_bytes > 0 {
-                ranges.push((span.destination_offset, end));
-            }
-        }
-        validate_disjoint_ranges(&mut ranges, "direct_io")?;
+#[cfg(debug_assertions)]
+fn assert_disjoint_span_destinations(spans: &[ReadSpan]) {
+    if spans.len() <= 1 {
+        return;
     }
-    Ok(())
+    let mut ranges: Vec<(usize, usize)> = spans
+        .iter()
+        .filter(|span| span.size_bytes > 0)
+        .map(|span| {
+            (
+                span.destination_offset,
+                span.destination_offset + span.size_bytes,
+            )
+        })
+        .collect();
+    debug_assert!(
+        validate_disjoint_ranges(&mut ranges, "AsyncPageReader::read_operations").is_ok(),
+        "AsyncPageReader::read_operations caller passed overlapping destination spans"
+    );
 }
 
 /// Execute `operations` (or subset `operation_indices`) via `IoPool` (or caller thread for 1 op).
 ///
 /// # Safety
-/// Every span in `spans` referenced by `operations` must lie within `destination`, and when
-/// `assume_disjoint` is `true` those destination ranges must also be pairwise disjoint.
+/// Every span in `spans` referenced by `operations` must lie within
+/// `destinations[span.destination_index]` and be pairwise disjoint across all spans.
 #[allow(clippy::too_many_arguments)]
 unsafe fn read_operations_via_pool<F: Borrow<OpenedShardFile> + Sync>(
     files: &[F],
@@ -249,29 +257,36 @@ unsafe fn read_operations_via_pool<F: Borrow<OpenedShardFile> + Sync>(
     operations: &[ReadOperation],
     operation_indices: Option<&[usize]>,
     spans: &[ReadSpan],
-    destination: &mut [u8],
-    assume_disjoint: bool,
+    destinations: &mut [&mut [u8]],
 ) -> Result<()> {
     let num_operations = operation_indices.map_or(operations.len(), |indices| indices.len());
     if num_operations == 0 {
         return Ok(());
     }
-    if !assume_disjoint {
-        validate_disjoint_span_destinations(spans)?;
-    }
-    let base_pointer = SendMutPointer(destination.as_mut_ptr());
+    let single_pointer;
+    let multi_pointers;
+    let base_pointers: &[SendMutPointer] = if destinations.len() == 1 {
+        single_pointer = [SendMutPointer(destinations[0].as_mut_ptr())];
+        &single_pointer
+    } else {
+        multi_pointers = destinations
+            .iter_mut()
+            .map(|slice| SendMutPointer(slice.as_mut_ptr()))
+            .collect::<Vec<_>>();
+        &multi_pointers
+    };
     let pool = IoPool::get_global();
     let run_one = |index: usize, scratch: &mut WorkerScratch| {
         let operation = operations[operation_indices.map_or(index, |indices| indices[index])];
         let file = files[operation.file_index as usize - file_index_base].borrow();
-        // SAFETY: Disjoint in-bounds destination slices verified above (or by caller), and
-        // `run_parallel` drains every worker before returning.
+        // SAFETY: Caller upheld disjoint in-bounds destination slices, and `run_parallel`
+        // drains every worker before returning.
         unsafe {
             read_single_operation_pointer(
                 file,
                 operation,
                 &spans[operation.span_start..operation.span_end],
-                base_pointer,
+                base_pointers,
                 scratch,
             )
         }
@@ -319,8 +334,8 @@ pub(super) fn try_acquire_direct_ring(
 /// before executing any `IoPool` fallback.
 ///
 /// # Safety
-/// Every span in `spans` referenced by `operations` must lie within `destination`, and when
-/// `assume_disjoint` is `true` those destination ranges must also be pairwise disjoint.
+/// Every span in `spans` referenced by `operations` must lie within
+/// `destinations[span.destination_index]` and be pairwise disjoint across all spans.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn run_operations_with_guard<F: Borrow<OpenedShardFile> + Sync>(
     ring_guard: Option<parking_lot::MutexGuard<'_, PlatformAsyncReader>>,
@@ -328,23 +343,19 @@ pub(super) unsafe fn run_operations_with_guard<F: Borrow<OpenedShardFile> + Sync
     file_index_base: usize,
     operations: &[ReadOperation],
     spans: &[ReadSpan],
-    destination: &mut [u8],
-    assume_disjoint: bool,
+    destinations: &mut [&mut [u8]],
 ) -> Result<()> {
     if operations.is_empty() {
         return Ok(());
     }
     if let Some(mut guard) = ring_guard {
-        if !assume_disjoint {
-            validate_disjoint_span_destinations(spans)?;
-        }
         let outcome =
-            guard.read_operations(files, file_index_base, operations, spans, destination)?;
+            guard.read_operations(files, file_index_base, operations, spans, destinations)?;
         drop(guard);
         return match outcome {
             AsyncBatchOutcome::Done => Ok(()),
             AsyncBatchOutcome::FallbackAll => {
-                // SAFETY: Caller upheld destination bounds (and disjointness validated above).
+                // SAFETY: Caller upheld destination bounds and pairwise disjointness.
                 unsafe {
                     read_operations_via_pool(
                         files,
@@ -352,13 +363,12 @@ pub(super) unsafe fn run_operations_with_guard<F: Borrow<OpenedShardFile> + Sync
                         operations,
                         None,
                         spans,
-                        destination,
-                        true,
+                        destinations,
                     )
                 }
             }
             AsyncBatchOutcome::FallbackOperations(fallback) => {
-                // SAFETY: Caller upheld destination bounds (and disjointness validated above).
+                // SAFETY: Caller upheld destination bounds and pairwise disjointness.
                 unsafe {
                     read_operations_via_pool(
                         files,
@@ -366,14 +376,13 @@ pub(super) unsafe fn run_operations_with_guard<F: Borrow<OpenedShardFile> + Sync
                         operations,
                         Some(&fallback),
                         spans,
-                        destination,
-                        true,
+                        destinations,
                     )
                 }
             }
         };
     }
-    // SAFETY: Caller upheld destination bounds (and disjointness if `assume_disjoint`).
+    // SAFETY: Caller upheld destination bounds and pairwise disjointness.
     unsafe {
         read_operations_via_pool(
             files,
@@ -381,8 +390,7 @@ pub(super) unsafe fn run_operations_with_guard<F: Borrow<OpenedShardFile> + Sync
             operations,
             None,
             spans,
-            destination,
-            assume_disjoint,
+            destinations,
         )
     }
 }
@@ -417,7 +425,7 @@ impl PlatformAsyncReader {
         _file_index_base: usize,
         _operations: &[ReadOperation],
         _spans: &[ReadSpan],
-        _destination: &mut [u8],
+        _destinations: &mut [&mut [u8]],
     ) -> Result<AsyncBatchOutcome> {
         Ok(AsyncBatchOutcome::FallbackAll)
     }
@@ -448,7 +456,12 @@ impl AsyncPageReader {
         }
     }
 
-    pub(crate) fn read_operations(
+    /// Execute planned `operations` into `destination`.
+    ///
+    /// # Safety
+    /// Every span in `spans` referenced by `operations` must target pairwise disjoint byte ranges
+    /// within `destination` (verified via `debug_assert!` in debug builds).
+    pub(crate) unsafe fn read_operations(
         &self,
         files: &[OpenedShardFile],
         operations: &[ReadOperation],
@@ -459,14 +472,16 @@ impl AsyncPageReader {
             return Ok(());
         }
         validate_span_ranges(spans, destination.len())?;
+        #[cfg(debug_assertions)]
+        assert_disjoint_span_destinations(spans);
         let guard = (operations.len() > 1)
             .then(|| {
                 self.rings
                     .acquire(false, true, || Self::init_row_ring(files))
             })
             .flatten();
-        // SAFETY: `validate_span_ranges` verified every span is in bounds of `destination`;
-        // `assume_disjoint = false` checks disjointness before concurrent direct/pool writes.
-        unsafe { run_operations_with_guard(guard, files, 0, operations, spans, destination, false) }
+        let mut destinations = [destination];
+        // SAFETY: `validate_span_ranges` verified bounds and caller guarantees pairwise disjointness.
+        unsafe { run_operations_with_guard(guard, files, 0, operations, spans, &mut destinations) }
     }
 }

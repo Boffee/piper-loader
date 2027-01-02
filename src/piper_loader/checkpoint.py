@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
+from types import MappingProxyType
 from typing import NoReturn
 
 import torch
@@ -23,25 +25,308 @@ from piper_kernels.weights import (
     encode_weight_metadata,
 )
 
-from . import _safetensors
+from . import _core
 from ._packing import require_int as _require_int
 from ._packing import require_nonnegative_int as _require_nonnegative_int
-from ._safetensors import (
-    FileTensor,
-    SafetensorsIndex,
-    WeightSource,
-)
-from ._safetensors import normalize_dim as _normalize_dim
-from ._safetensors import read_limited_cpu_slot as _read_limited_cpu_slot
-from ._safetensors import resolve_split_sizes as _resolve_split_sizes
-from ._safetensors import validate_nonempty_sequence as _validate_nonempty_sequence
 
-_MAX_CPU_VALIDATED_SLOT_BYTES: int = _safetensors.MAX_CPU_VALIDATED_SLOT_BYTES
+# Upper bound for metadata-only `cpu_validated_slots` reads (e.g. variable-row
+# Trellis `row_offsets`), large enough for >4M int32 rows while blocking OOM DoS.
+_MAX_CPU_VALIDATED_FIELD_BYTES: int = 16 * 1024 * 1024
 
 PIPER_QUANT_METADATA_KEY: str = "piper_quantization"
 PIPER_QUANT_FORMAT_VERSION: int = 3
 _MAX_QUANTIZATION_METADATA_BYTES: int = 16 * 1024 * 1024
 _PIPER_QUANT_ROOT_KEYS: frozenset[str] = frozenset({"format_version", "weights"})
+
+_DTYPE_BY_NAME: Mapping[str, torch.dtype] = MappingProxyType(
+    {
+        "bool": torch.bool,
+        "uint8": torch.uint8,
+        "int8": torch.int8,
+        "uint16": torch.uint16,
+        "int16": torch.int16,
+        "uint32": torch.uint32,
+        "int32": torch.int32,
+        "uint64": torch.uint64,
+        "int64": torch.int64,
+        "float8_e4m3fn": torch.float8_e4m3fn,
+        "float8_e5m2": torch.float8_e5m2,
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+        "float32": torch.float32,
+        "float64": torch.float64,
+    }
+)
+
+
+def _resolve_torch_dtype(name: str) -> torch.dtype:
+    """Resolve a canonical Rust `DType::to_torch_name()` into a `torch.dtype`."""
+    try:
+        return _DTYPE_BY_NAME[name]
+    except KeyError as error:
+        raise ValueError(f"Unsupported torch dtype name: {name!r}") from error
+
+
+def _normalize_dim(dim: int, ndim: int) -> int:
+    normalized = _require_int(dim, "dim")
+    if ndim == 0:
+        raise ValueError("Cannot slice a 0-D scalar tensor.")
+    if normalized < -ndim or normalized >= ndim:
+        raise ValueError(
+            f"Dimension out of range (expected to be in range of [-{ndim}, {ndim - 1}], got {normalized})."
+        )
+    return normalized + ndim if normalized < 0 else normalized
+
+
+def _resolve_split_sizes(sizes: int | Sequence[int], dim_size: int) -> list[int]:
+    if isinstance(sizes, int) and not isinstance(sizes, bool):
+        if sizes <= 0:
+            raise ValueError(f"split size must be > 0; got {sizes}.")
+        if dim_size == 0:
+            return [0]
+        full, remaining = divmod(dim_size, sizes)
+        return [sizes] * full + ([remaining] if remaining else [])
+    if isinstance(sizes, Sequence) and not isinstance(sizes, (str, bytes)):
+        return [_require_nonnegative_int(size, "split size") for size in sizes]
+    raise TypeError(f"split sizes must be an int or sequence of ints; got {type(sizes).__name__}.")
+
+
+def _validate_nonempty_sequence(
+    values: object,
+    expected_type: type | tuple[type, ...],
+    *,
+    operation: str,
+    type_label: str,
+    entry_label: str | None = None,
+) -> None:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence) or not values:
+        raise ValueError(f"{operation}() expects a non-empty sequence of {type_label}.")
+    resolved_label = type_label if entry_label is None else entry_label
+    for index, entry in enumerate(values):
+        if not isinstance(entry, expected_type):
+            raise TypeError(
+                f"{operation}() entry {index} must be a {resolved_label}; got {type(entry).__name__}."
+            )
+
+
+class FileTensor:
+    """Self-contained, handle-free lazy tensor descriptor over one or more `.safetensors` files."""
+
+    _raw: _core.FileTensor
+
+    def __init__(self) -> None:
+        raise TypeError("Obtain FileTensor from SafetensorsIndex or open_checkpoint()")
+
+    @classmethod
+    def _from_raw(cls, raw: _core.FileTensor) -> FileTensor:
+        instance = object.__new__(cls)
+        instance._raw = raw
+        return instance
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, FileTensor):
+            return self._raw == other._raw
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self._raw)
+
+    def __repr__(self) -> str:
+        return f"FileTensor(shape={self.shape}, dtype={self.dtype}, nbytes={self.nbytes})"
+
+    def _get_identity_key(self) -> _core.FileTensorIdentity:
+        return self._raw.identity
+
+    @property
+    def files(self) -> tuple[Path, ...]:
+        """Unique backing checkpoint file paths referenced by this tensor in segment order."""
+        return tuple(self._raw.files)
+
+    @property
+    def offset(self) -> int:
+        return self._raw.offset
+
+    @property
+    def nbytes(self) -> int:
+        return self._raw.nbytes
+
+    @property
+    def is_contiguous(self) -> bool:
+        return self._raw.is_contiguous
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return _resolve_torch_dtype(self._raw.dtype)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return tuple(self._raw.shape)
+
+    @property
+    def ndim(self) -> int:
+        return self._raw.ndim
+
+    def numel(self) -> int:
+        return self._raw.numel()
+
+    @classmethod
+    def cat(cls, tensors: Sequence[FileTensor], dim: int = 0) -> FileTensor:
+        """Zero-read concatenation of :class:`FileTensor`s along ``dim=0`` (across shards/files)."""
+        _validate_nonempty_sequence(
+            tensors, FileTensor, operation="FileTensor.cat", type_label="FileTensor"
+        )
+        normalized_dim = _require_int(dim, "dim")
+        return cls._from_raw(_core.FileTensor.cat([tensor._raw for tensor in tensors], normalized_dim))
+
+    @classmethod
+    def stack(cls, tensors: Sequence[FileTensor], dim: int = 0) -> FileTensor:
+        """Zero-read stacking of matching :class:`FileTensor`s along a new leading ``dim=0``."""
+        _validate_nonempty_sequence(
+            tensors, FileTensor, operation="FileTensor.stack", type_label="FileTensor"
+        )
+        normalized_dim = _require_int(dim, "dim")
+        return cls._from_raw(_core.FileTensor.stack([tensor._raw for tensor in tensors], normalized_dim))
+
+    def reshape(self, *shape: int | Sequence[int]) -> FileTensor:
+        """Metadata-only reshape preserving exact physical bytes (zero disk I/O).
+
+        Accepts either ``tensor.reshape(a, b)`` or ``tensor.reshape((a, b))``,
+        supporting at most one ``-1`` inferred dimension.
+        """
+        if not shape:
+            raise TypeError("reshape() missing 1 required positional argument: 'shape'")
+        if (
+            len(shape) == 1
+            and isinstance(shape[0], Sequence)
+            and not isinstance(shape[0], (str, bytes))
+        ):
+            dims = [_require_int(dim, "shape dim") for dim in shape[0]]
+        else:
+            dims = [_require_int(dim, "shape dim") for dim in shape]
+        return FileTensor._from_raw(self._raw.reshape(dims))
+
+    def narrow(self, dim: int, start: int, length: int) -> FileTensor:
+        """Zero-read slice along ``dim`` (supports ``dim=0``, ``dim=1``, and negative dims)."""
+        normalized_dim = _require_int(dim, "dim")
+        normalized_start = _require_nonnegative_int(start, "start")
+        normalized_length = _require_nonnegative_int(length, "length")
+        return FileTensor._from_raw(
+            self._raw.narrow(normalized_dim, normalized_start, normalized_length)
+        )
+
+    def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[FileTensor, ...]:
+        """Split along ``dim`` into :class:`FileTensor` parts (section sizes or chunk size)."""
+        normalized_dim = _normalize_dim(dim, self.ndim)
+        resolved = _resolve_split_sizes(sizes, self.shape[normalized_dim])
+        return tuple(FileTensor._from_raw(part) for part in self._raw.split(resolved, normalized_dim))
+
+    def unbind(self, dim: int = 0) -> tuple[FileTensor, ...]:
+        """Zero-read unbind along ``dim`` (removes ``dim``, matching ``torch.Tensor.unbind``)."""
+        normalized_dim = _require_int(dim, "dim")
+        return tuple(FileTensor._from_raw(part) for part in self._raw.unbind(normalized_dim))
+
+    def read_bytes(self, *, max_bytes: int | None = None) -> bytes:
+        """Read exact raw bytes from disk, optionally enforcing a ``max_bytes`` ceiling."""
+        limit = (
+            None
+            if max_bytes is None
+            else min(_require_nonnegative_int(max_bytes, "max_bytes"), (1 << 64) - 1)
+        )
+        return self._raw.read_bytes(limit)
+
+    def read_cpu(self, *, max_bytes: int | None = None) -> torch.Tensor:
+        """Read exact bytes from disk directly into a fresh resizable CPU tensor."""
+        limit = (
+            None
+            if max_bytes is None
+            else min(_require_nonnegative_int(max_bytes, "max_bytes"), (1 << 64) - 1)
+        )
+        if limit is not None and self.nbytes > limit:
+            raise ValueError(
+                f"file tensor byte size ({self.nbytes}) exceeds max_bytes limit ({limit})"
+            )
+        with torch.inference_mode(False):
+            output = torch.empty(self.shape, dtype=self.dtype, device="cpu")
+        self._raw.read_into_pointer(int(output.data_ptr()), int(output.nbytes), limit)
+        return output
+
+
+class SafetensorsIndex:
+    """Handle-free index over a `.safetensors` file or sharded `*.safetensors.index.json`."""
+
+    _raw: _core.SafetensorsIndex
+
+    def __init__(self) -> None:
+        raise TypeError("Construct SafetensorsIndex via SafetensorsIndex.open()")
+
+    @classmethod
+    def _from_raw(cls, raw: _core.SafetensorsIndex) -> SafetensorsIndex:
+        instance = object.__new__(cls)
+        instance._raw = raw
+        return instance
+
+    @classmethod
+    def open(cls, path: str | Path, *, allow_external_symlinks: bool = True) -> SafetensorsIndex:
+        return cls._from_raw(_core.SafetensorsIndex.open(str(path), allow_external_symlinks))
+
+    def __len__(self) -> int:
+        return len(self._raw)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and self._raw.get(key) is not None
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._raw.keys())
+
+    def keys(self) -> list[str]:
+        return self._raw.keys()
+
+    def values(self) -> list[FileTensor]:
+        return [FileTensor._from_raw(raw) for _, raw in self._raw.collect_entries()]
+
+    def items(self) -> list[tuple[str, FileTensor]]:
+        return [(key, FileTensor._from_raw(raw)) for key, raw in self._raw.collect_entries()]
+
+    @property
+    def metadata(self) -> dict[str, str]:
+        return self._raw.metadata
+
+    @property
+    def shard_metadata(self) -> dict[Path, dict[str, str]]:
+        """Return per-shard ``__metadata__`` keyed by each shard's :class:`Path` in shard order."""
+        return dict(self._raw.shard_metadata)
+
+    def __getitem__(self, key: str) -> FileTensor:
+        file_tensor = self._raw.get(key)
+        if file_tensor is None:
+            raise KeyError(key)
+        return FileTensor._from_raw(file_tensor)
+
+    def get(self, key: str) -> FileTensor | None:
+        file_tensor = self._raw.get(key)
+        return None if file_tensor is None else FileTensor._from_raw(file_tensor)
+
+
+WeightSource = torch.Tensor | FileTensor
+
+
+def _read_limited_cpu_field(
+    source: WeightSource,
+    label: str,
+    *,
+    require_frozen_cpu: bool = False,
+) -> torch.Tensor:
+    """Read a host metadata field enforcing `_MAX_CPU_VALIDATED_FIELD_BYTES`."""
+    if source.nbytes > _MAX_CPU_VALIDATED_FIELD_BYTES:
+        raise ValueError(
+            f"Quantized metadata field {label!r} byte size ({source.nbytes}) exceeds "
+            f"max_bytes limit ({_MAX_CPU_VALIDATED_FIELD_BYTES})."
+        )
+    if isinstance(source, FileTensor):
+        return source.read_cpu(max_bytes=_MAX_CPU_VALIDATED_FIELD_BYTES)
+    if require_frozen_cpu and (source.device.type != "cpu" or source.requires_grad):
+        raise ValueError(f"Host tensor {label!r} must be a frozen CPU tensor.")
+    return source.detach().to("cpu").contiguous()
 
 
 def _apply_tensor_span(
@@ -71,7 +356,7 @@ def _apply_tensor_span(
     return (torch.cat(pieces, dim=0) if pieces else flat.new_empty((0,))).reshape(span.shape)
 
 
-def _apply_slot_span(source: WeightSource, span: SliceSpan) -> WeightSource:
+def _apply_field_span(source: WeightSource, span: SliceSpan) -> WeightSource:
     """Apply a `piper_kernels.weights` slice plan span to a `FileTensor` or CPU `Tensor`."""
     if span is None:
         return source
@@ -127,9 +412,20 @@ class QuantizedWeightSpec:
     metadata: Mapping[str, object]
     active_type: type[torch.Tensor] | None = None
 
-    def _resolve_logical_meta(self) -> tuple[tuple[int, ...], torch.dtype]:
+    @cached_property
+    def _logical_meta(self) -> tuple[tuple[int, ...], torch.dtype]:
         shell = self.to_meta()
         return (tuple(int(dim) for dim in shell.shape), shell.dtype)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.storage, Mapping):
+            raise TypeError(f"storage must be a Mapping; got {type(self.storage).__name__}.")
+        if not isinstance(self.metadata, Mapping):
+            raise TypeError(f"metadata must be a Mapping; got {type(self.metadata).__name__}.")
+        self.__dict__["storage"] = MappingProxyType(dict(self.storage))
+        self.__dict__["metadata"] = MappingProxyType(dict(self.metadata))
+        # Single-boundary zero-I/O structural validation & logical metadata caching on `meta`.
+        _ = self._logical_meta
 
     @classmethod
     def from_weight(
@@ -152,36 +448,38 @@ class QuantizedWeightSpec:
     @property
     def shape(self) -> tuple[int, ...]:
         """Logical unpacked weight shape resolved without reading file payloads."""
-        return self._resolve_logical_meta()[0]
+        return self._logical_meta[0]
 
     @property
     def dtype(self) -> torch.dtype:
         """Logical compute dtype resolved without reading file payloads."""
-        return self._resolve_logical_meta()[1]
+        return self._logical_meta[1]
 
     @property
     def ndim(self) -> int:
         """Number of dimensions of the logical unpacked weight."""
-        return len(self.shape)
-
-    def numel(self) -> int:
-        """Total logical elements of the unpacked weight."""
-        return math.prod(self.shape)
+        return len(self._logical_meta[0])
 
     @property
     def resolved_active_type(self) -> type[torch.Tensor]:
+        """Target active tensor type (`weight_type` when `active_type` is `None`)."""
         return self.weight_type if self.active_type is None else self.active_type
 
     @property
     def needs_transcode(self) -> bool:
+        """Whether this weight must transcode from `weight_type` into `resolved_active_type`."""
         return self.resolved_active_type is not self.weight_type
+
+    def numel(self) -> int:
+        """Total logical elements of the unpacked weight."""
+        return math.prod(self._logical_meta[0])
 
     def _to_meta_cached(self, shared: dict[object, torch.Tensor] | None = None) -> QuantizedWeight:
         with torch.inference_mode(False):
-            meta_slots: dict[str, torch.Tensor] = {}
+            meta_fields: dict[str, torch.Tensor] = {}
             for name, source in self.storage.items():
                 if shared is None:
-                    meta_slots[name] = torch.empty(
+                    meta_fields[name] = torch.empty(
                         tuple(source.shape), dtype=source.dtype, device="meta"
                     )
                 else:
@@ -192,34 +490,34 @@ class QuantizedWeightSpec:
                             tuple(source.shape), dtype=source.dtype, device="meta"
                         )
                         shared[key] = buffer
-                    meta_slots[name] = buffer
-            return self.weight_type.from_storage(meta_slots, dict(self.metadata))
+                    meta_fields[name] = buffer
+            return self.weight_type.from_storage(meta_fields, dict(self.metadata))
 
     def to_meta(self) -> QuantizedWeight:
         """Construct a zero-VRAM, zero-I/O ``meta`` :class:`QuantizedWeight` shell."""
         return self._to_meta_cached()
 
-    def _read_cpu_slots(self) -> dict[str, torch.Tensor] | None:
+    def _read_cpu_fields(self) -> dict[str, torch.Tensor] | None:
         """Read only required `cpu_validated_slots` (e.g. variable-row Trellis `row_offsets`)."""
-        required_slots = self.weight_type.cpu_validated_slots
-        cpu_slots = {
-            name: _read_limited_cpu_slot(self.storage[name], name)
-            for name in required_slots
+        required_fields = self.weight_type.cpu_validated_slots
+        cpu_fields = {
+            name: _read_limited_cpu_field(self.storage[name], name)
+            for name in required_fields
             if name in self.storage
         }
-        return cpu_slots or None
+        return cpu_fields or None
 
-    def _validate_cpu_slots(
-        self, cpu_slots: Mapping[str, torch.Tensor] | None = None
+    def _validate_cpu_fields(
+        self, cpu_fields: Mapping[str, torch.Tensor] | None = None
     ) -> dict[str, torch.Tensor]:
-        """Validate required untrusted host metadata slots via an all-`meta` shell."""
-        resolved = self._read_cpu_slots() if cpu_slots is None else dict(cpu_slots)
+        """Validate required untrusted host metadata fields via an all-`meta` shell."""
+        resolved = self._read_cpu_fields() if cpu_fields is None else dict(cpu_fields)
         if resolved:
             self.to_meta().validate_cpu_slots(resolved)
         return resolved or {}
 
     def read_cpu(self, *, max_bytes: int | None = None) -> QuantizedWeight:
-        """Read all storage slots to CPU, validate CPU metadata slots, and wrap zero-copy."""
+        """Read all storage fields to CPU, validate CPU metadata fields, and wrap zero-copy."""
         limit = None if max_bytes is None else _require_nonnegative_int(max_bytes, "max_bytes")
         total_bytes = sum(source.nbytes for source in self.storage.values())
         if limit is not None and total_bytes > limit:
@@ -228,11 +526,11 @@ class QuantizedWeightSpec:
                 f"max_bytes limit ({limit})."
             )
         with torch.inference_mode(False):
-            cpu_slots = self._validate_cpu_slots()
+            cpu_fields = self._validate_cpu_fields()
             buffers: dict[str, torch.Tensor] = {}
             for name, source in self.storage.items():
-                if name in cpu_slots:
-                    buffers[name] = cpu_slots[name]
+                if name in cpu_fields:
+                    buffers[name] = cpu_fields[name]
                 elif isinstance(source, FileTensor):
                     buffers[name] = source.read_cpu(max_bytes=limit)
                 else:
@@ -255,25 +553,25 @@ class QuantizedWeightSpec:
         with torch.inference_mode(False):
             new_storage: dict[str, WeightSource] = {}
             weight_name = specs[0].weight_type.__name__
-            for name, slot_spec in plan.slots.items():
-                if isinstance(slot_spec, torch.Tensor):
-                    new_storage[name] = slot_spec
-                elif isinstance(slot_spec, ConcatSlotSpan):
+            for name, field_spec in plan.slots.items():
+                if isinstance(field_spec, torch.Tensor):
+                    new_storage[name] = field_spec
+                elif isinstance(field_spec, ConcatSlotSpan):
                     parts: list[WeightSource] = []
-                    for index, span in slot_spec.parts:
+                    for index, span in field_spec.parts:
                         if name not in specs[index].storage:
                             raise RuntimeError(
-                                f"{weight_name} storage plan referenced unknown slot {name!r} on input {index}."
+                                f"{weight_name} storage plan referenced unknown field {name!r} on input {index}."
                             )
-                        parts.append(_apply_slot_span(specs[index].storage[name], span))
-                    new_storage[name] = _cat_weight_sources(parts, shape=slot_spec.shape)
+                        parts.append(_apply_field_span(specs[index].storage[name], span))
+                    new_storage[name] = _cat_weight_sources(parts, shape=field_spec.shape)
                 else:
                     if name not in specs[0].storage:
                         raise RuntimeError(
-                            f"{weight_name} storage plan referenced unknown slot {name!r}."
+                            f"{weight_name} storage plan referenced unknown field {name!r}."
                         )
-                    new_storage[name] = _apply_slot_span(specs[0].storage[name], slot_spec)
-            # Keep all in-memory tensor slots on a consistent device (never mix CPU + CUDA).
+                    new_storage[name] = _apply_field_span(specs[0].storage[name], field_spec)
+            # Keep all in-memory tensor fields on a consistent device (never mix CPU + CUDA).
             if any(
                 isinstance(value, torch.Tensor) and value.device.type == "cpu"
                 for value in new_storage.values()
@@ -291,16 +589,16 @@ class QuantizedWeightSpec:
     def _apply_slice_plan(
         self,
         shell: QuantizedWeight,
-        cpu_slots: dict[str, torch.Tensor] | None,
+        cpu_fields: dict[str, torch.Tensor] | None,
         normalized_dim: int,
         start: int,
         length: int,
     ) -> QuantizedWeightSpec:
         end = start + length
         if normalized_dim == 0:
-            plan = shell.row_slice_plan(start, end, cpu_slots=cpu_slots)
+            plan = shell.row_slice_plan(start, end, cpu_slots=cpu_fields)
         elif normalized_dim == 1:
-            plan = shell.col_slice_plan(start, end, cpu_slots=cpu_slots)
+            plan = shell.col_slice_plan(start, end, cpu_slots=cpu_fields)
         else:
             raise ValueError(
                 f"QuantizedWeightSpec slicing only supports dim 0 or 1; got dim={normalized_dim}."
@@ -311,49 +609,49 @@ class QuantizedWeightSpec:
         """Format-agnostic row (`dim=0`) or column (`dim=1`) shard via `piper-kernels` slice plans."""
         normalized_start = _require_nonnegative_int(start, "start")
         normalized_length = _require_nonnegative_int(length, "length")
-        shell = self.to_meta()
-        normalized_dim = _normalize_dim(dim, int(shell.ndim))
+        normalized_dim = _normalize_dim(dim, self.ndim)
         if normalized_dim not in (0, 1):
             raise ValueError(
                 f"QuantizedWeightSpec.narrow() only supports dim 0 or 1; got dim={dim}."
             )
-        cpu_slots = self._read_cpu_slots()
+        shell = self.to_meta()
+        cpu_fields = self._read_cpu_fields()
         return self._apply_slice_plan(
-            shell, cpu_slots, normalized_dim, normalized_start, normalized_length
+            shell, cpu_fields, normalized_dim, normalized_start, normalized_length
         )
 
     def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[QuantizedWeightSpec, ...]:
-        """Format-agnostic split along `dim=0` or `dim=1`, reading any CPU metadata slot once."""
-        shell = self.to_meta()
-        normalized_dim = _normalize_dim(dim, int(shell.ndim))
+        """Format-agnostic split along `dim=0` or `dim=1`, reading any CPU metadata field once."""
+        normalized_dim = _normalize_dim(dim, self.ndim)
         if normalized_dim not in (0, 1):
             raise ValueError(
                 f"QuantizedWeightSpec.split() only supports dim 0 or 1; got dim={dim}."
             )
-        dim_size = int(shell.shape[normalized_dim])
+        dim_size = self.shape[normalized_dim]
         resolved = _resolve_split_sizes(sizes, dim_size)
         if sum(resolved) != dim_size:
             raise ValueError(
                 f"split sizes sum ({sum(resolved)}) does not match dim {normalized_dim} size ({dim_size})."
             )
-        cpu_slots = self._read_cpu_slots()
+        shell = self.to_meta()
+        cpu_fields = self._read_cpu_fields()
         parts: list[QuantizedWeightSpec] = []
         cursor = 0
         for size in resolved:
-            parts.append(self._apply_slice_plan(shell, cpu_slots, normalized_dim, cursor, size))
+            parts.append(self._apply_slice_plan(shell, cpu_fields, normalized_dim, cursor, size))
             cursor += size
         return tuple(parts)
 
     def unbind(self, dim: int = 0) -> tuple[QuantizedWeightSpec, ...]:
         """Format-agnostic zero-payload-I/O 3-D→2-D unbind along ``dim=0`` via ``slot_slice_plans``."""
-        shell = self.to_meta()
-        normalized_dim = _normalize_dim(dim, int(shell.ndim))
+        normalized_dim = _normalize_dim(dim, self.ndim)
         if normalized_dim != 0:
             raise ValueError(f"QuantizedWeightSpec.unbind() only supports dim=0; got dim={dim}.")
+        shell = self.to_meta()
         if shell.ndim != 3:
             shell.slot_slice_plans()
-        cpu_slots = self._read_cpu_slots()
-        plans = shell.slot_slice_plans(cpu_slots=cpu_slots)
+        cpu_fields = self._read_cpu_fields()
+        plans = shell.slot_slice_plans(cpu_slots=cpu_fields)
         return tuple(
             QuantizedWeightSpec._materialize_plan((self,), plan, active_type=self.active_type)
             for plan in plans
@@ -417,8 +715,8 @@ class QuantizedWeightSpec:
         if any(spec.weight_type is not specs[0].weight_type for spec in specs[1:]) or invalid_rank:
             plan_callback(shells, dim=normalized_dim)
         with torch.inference_mode(False):
-            cpu_slots = [spec._read_cpu_slots() for spec in specs]
-            plan = plan_callback(shells, dim=normalized_dim, cpu_slots=cpu_slots)
+            cpu_fields = [spec._read_cpu_fields() for spec in specs]
+            plan = plan_callback(shells, dim=normalized_dim, cpu_slots=cpu_fields)
             return cls._materialize_plan(specs, plan, active_type=active_type)
 
     @classmethod
@@ -490,12 +788,20 @@ def _merge_checkpoint_values(
         )
 
     with torch.inference_mode(False):
+        dense_values = [value for value in values if isinstance(value, (FileTensor, torch.Tensor))]
+        has_file = any(isinstance(value, FileTensor) for value in dense_values)
+        if has_file:
+            meta_shells = [torch.empty(tuple(value.shape), dtype=value.dtype, device="meta") for value in dense_values]
+            _ = (
+                torch.stack(meta_shells, dim=normalized_dim)
+                if stack
+                else torch.cat(meta_shells, dim=normalized_dim)
+            )
         tensors = [
             value.read_cpu() if isinstance(value, FileTensor) else value
-            for value in values
-            if isinstance(value, (FileTensor, torch.Tensor))
+            for value in dense_values
         ]
-        if any(isinstance(value, FileTensor) for value in values):
+        if has_file:
             tensors = [tensor.detach().to("cpu").contiguous() for tensor in tensors]
         return torch.stack(tensors, dim=normalized_dim) if stack else torch.cat(tensors, dim=normalized_dim)
 
@@ -593,14 +899,13 @@ def encode_checkpoint_quantization(
             "format_version": PIPER_QUANT_FORMAT_VERSION,
             "weights": encoded_leaves,
         },
+        ensure_ascii=True,
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
     )
-    if (
-        len(encoded) > _MAX_QUANTIZATION_METADATA_BYTES
-        or len(encoded.encode("utf-8")) > _MAX_QUANTIZATION_METADATA_BYTES
-    ):
+    # `ensure_ascii=True` guarantees UTF-8 byte length equals `len(encoded)`.
+    if len(encoded) > _MAX_QUANTIZATION_METADATA_BYTES:
         raise ValueError(
             f"{PIPER_QUANT_METADATA_KEY!r} metadata exceeds "
             f"{_MAX_QUANTIZATION_METADATA_BYTES}-byte limit; "
@@ -662,14 +967,11 @@ def _extract_weight_storage(
         consumed.add(flat_key)
         storage[slot] = value
 
-    spec = QuantizedWeightSpec(
+    return QuantizedWeightSpec(
         weight_type=metadata_spec.weight_type,
         storage=storage,
         metadata=metadata_spec.metadata,
     )
-    # Zero-I/O structural validation (shapes, dtypes, alignment, metadata) on `meta`.
-    spec._resolve_logical_meta()
-    return spec
 
 
 def fold_quantized_checkpoint(
@@ -708,7 +1010,7 @@ def open_checkpoint(
         if isinstance(source, SafetensorsIndex)
         else SafetensorsIndex.open(source, allow_external_symlinks=allow_external_symlinks)
     )
-    raw_state: dict[str, CheckpointValue] = {key: index[key] for key in index}
+    raw_state: dict[str, CheckpointValue] = dict(index.items())
     quantized = _merge_shard_quantization(index)
     return fold_quantized_checkpoint(raw_state, quantized)
 

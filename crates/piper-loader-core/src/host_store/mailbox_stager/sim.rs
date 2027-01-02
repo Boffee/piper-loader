@@ -75,7 +75,7 @@ impl MailboxStager {
         for (slab_index, &nbytes) in slab_copy_bytes.iter().enumerate() {
             let target_max = match target.as_ref() {
                 TargetKind::WeightSlabs { slabs } => {
-                    slabs.get(slab_index).map_or(0, |slab| slab.slot_bytes)
+                    slabs.get(slab_index).map_or(0, |slab| slab.entry_bytes)
                 }
                 TargetKind::RowTable {
                     field_aligned_strides,
@@ -237,7 +237,7 @@ impl MailboxStager {
         let Some(_buffers_keep) = buffers_keep else {
             return Err(LoaderError::State("MailboxStager is closed".into()));
         };
-        if self.shared.abort.load(Ordering::Acquire) {
+        if self.shared.is_aborting() {
             self.validate_status()?;
             return Err(LoaderError::State("MailboxStager is aborted".into()));
         }
@@ -249,7 +249,7 @@ impl MailboxStager {
         if slot_generation > 0 {
             let free_pointer = slot.get_atomic_i64(MAILBOX_OFFSET_FREE_GENERATION);
             while free_pointer.load(Ordering::Acquire) < slot_generation {
-                if self.shared.stop.load(Ordering::Acquire) {
+                if self.shared.is_stopped() {
                     return Err(LoaderError::State(
                         "MailboxStager closed during exchange".into(),
                     ));
@@ -279,7 +279,7 @@ impl MailboxStager {
             .load(Ordering::Acquire)
             != sequence
         {
-            if self.shared.stop.load(Ordering::Acquire) {
+            if self.shared.is_stopped() {
                 return Err(LoaderError::State(
                     "MailboxStager closed during exchange".into(),
                 ));
@@ -380,7 +380,7 @@ impl MailboxStager {
             .load(Ordering::Acquire)
             < slot_generation + 1
         {
-            if self.shared.stop.load(Ordering::Acquire) {
+            if self.shared.is_stopped() {
                 return Err(LoaderError::State(
                     "MailboxStager closed during exchange".into(),
                 ));

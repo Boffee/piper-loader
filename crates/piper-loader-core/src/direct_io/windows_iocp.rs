@@ -4,7 +4,6 @@ use std::fs::File;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::ptr;
-use std::sync::atomic::Ordering;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
@@ -126,9 +125,7 @@ impl PlatformAsyncReader {
             || slot_bytes > u32::MAX as usize
             || queue_depth == 0
             || queue_depth > MAX_ASYNC_QUEUE_DEPTH
-            || !files
-                .iter()
-                .any(|file| file.primary_is_direct.load(Ordering::Relaxed))
+            || !files.iter().any(OpenedShardFile::is_direct)
         {
             return None;
         }
@@ -144,16 +141,15 @@ impl PlatformAsyncReader {
         let mut opened_any = false;
         for (index, shard) in files.iter().enumerate() {
             let opened = shard
-                .primary_is_direct
-                .load(Ordering::Relaxed)
+                .is_direct()
                 .then(|| {
                     std::fs::OpenOptions::new()
                         .read(true)
                         .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED)
-                        .open(&shard.fingerprint.path)
+                        .open(&shard.fingerprint().path)
                         .ok()
                         .filter(|file| file.metadata().is_ok_and(|metadata| metadata.is_file()))
-                        .filter(|file| shard.fingerprint.validate_open_file(file).is_ok())
+                        .filter(|file| shard.fingerprint().validate_open_file(file).is_ok())
                 })
                 .flatten()
                 .filter(|file| {
@@ -200,7 +196,7 @@ impl PlatformAsyncReader {
         file_index_base: usize,
         operations: &[ReadOperation],
         spans: &[ReadSpan],
-        destination: &mut [u8],
+        destinations: &mut [&mut [u8]],
     ) -> Result<AsyncBatchOutcome> {
         if self.poisoned || self.buffer.is_none() || self.overlapped.is_none() {
             return Ok(AsyncBatchOutcome::FallbackAll);
@@ -330,7 +326,7 @@ impl PlatformAsyncReader {
                         file_index_base,
                         operations,
                         spans,
-                        destination,
+                        destinations,
                         &mut fallback,
                     );
                 }
