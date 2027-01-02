@@ -44,15 +44,28 @@ impl<'a> EntryReadLease<'a> {
     }
 
     pub(super) fn release_locked(mut self, guard: &mut RamCache) {
-        guard.release_reader(self.id);
+        guard.release_reader(self.id, false);
         self.released = true;
+    }
+
+    /// Permanently anchor every leased span in [`RamCache`] (leak-over-UAF on GPU sync failure)
+    /// while releasing `active_readers` so `unregister_entry` wakes and errors instead of hanging.
+    pub(super) fn leak_all(cache: &Mutex<RamCache>, leases: &mut Vec<Self>) {
+        if leases.is_empty() {
+            return;
+        }
+        let mut guard = cache.lock();
+        for mut lease in leases.drain(..) {
+            guard.release_reader(lease.id, true);
+            lease.released = true;
+        }
     }
 }
 
 impl Drop for EntryReadLease<'_> {
     fn drop(&mut self) {
         if !self.released {
-            self.cache.lock().release_reader(self.id);
+            self.cache.lock().release_reader(self.id, false);
         }
     }
 }
@@ -290,6 +303,12 @@ impl RamCache {
         if span.active_readers > 0 {
             return Ok(Some((true, Vec::new())));
         }
+        if span.leaked {
+            return Err(LoaderError::State(format!(
+                "EntryId {} has a leaked GPU DMA lease after synchronization failure and cannot be unregistered",
+                id.0
+            )));
+        }
         if !span.is_idle()? {
             return Ok(Some((false, span.in_flight.clone())));
         }
@@ -487,10 +506,11 @@ impl RamCache {
             .expect("EntryReadLease active_readers overflow");
     }
 
-    fn release_reader(&mut self, id: EntryId) {
+    fn release_reader(&mut self, id: EntryId, leaked: bool) {
         if let Some(state) = self.entries.get_mut(&id)
             && let Some(span) = state.residency_mut()
         {
+            span.leaked |= leaked;
             span.active_readers = span.active_readers.saturating_sub(1);
             if span.active_readers == 0 && matches!(state, EntryState::Unregistering(_)) {
                 self.unregister_condvar.notify_all();
@@ -635,7 +655,7 @@ impl Drop for RamCache {
         let mut all_quiescent = self.active_unpublished_writes == 0;
         for state in self.entries.values_mut() {
             if let Some(span) = state.residency_mut() {
-                all_quiescent &= span.active_readers == 0;
+                all_quiescent &= span.active_readers == 0 && !span.leaked;
                 for lease in span.in_flight.drain(..) {
                     all_quiescent &= lease.synchronize_host().is_ok();
                 }

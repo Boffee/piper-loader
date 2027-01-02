@@ -75,6 +75,7 @@ flush = "Submit queued GPU commands or flush deferred cache demotions (`flush_st
 free = "[Scoped] Verb: release raw OS or GPU-mapped host allocations (`free_mapped_host`, `free_os_aligned`); Adjective: unoccupied or excluding a dependency (`free_list`, `free_indices`, `read_ranges_gpu_api_free`)."
 insert = "Add a new entry, chunk, or open file handle into a cache or state map (`insert_chunk`, `insert_bucket`)."
 install = "Point live module parameters or views at a loaded GPU buffer or arena chunk (`install_chunk`, `install_pinned_chunk`)."
+leak = "Intentionally retain backing host or GPU memory until process exit when synchronization fails to prevent DMA use-after-free (`leak_all`, `leak_permanently`, `EntryGuard.leak`)."
 load = "[Scoped] Verb: materialize resident/offloaded weights or state onto the target GPU (`ModelLoader.load`, `StateCache.load`, `_load_all_vram`), or dynamically resolve a GPU FFI shared library/symbol (`try_load_backend`, `load_symbol`)."
 open = "Acquire a handle to checkpoints, shards, runtimes, or mailboxes (`open_checkpoint`, `open_offload_runtime`; paired with `close`)."
 prefetch = "Initiate non-blocking lookahead staging for an upcoming block, slice, or table lookup (`prefetch_rows`, `prefetch_slices`, `_prefetch_blocks`)."

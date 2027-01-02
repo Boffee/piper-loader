@@ -236,6 +236,9 @@ impl PyHostStore {
         if sync_failed {
             // Tier-1 leak-over-UAF: fallback stream synchronization failed so the GPU may still
             // reference `HostStore` pinned/staging memory and caller destination buffers.
+            if let Some(entry_guard) = guard {
+                entry_guard.leak_guard();
+            }
             std::mem::forget(Arc::clone(&self.inner));
             if let Some(objects) = keep_alive {
                 std::mem::forget(objects);
@@ -635,6 +638,29 @@ impl PyEntryGuard {
         (failed, first_error)
     }
 
+    pub(crate) fn leak_guard(&self) {
+        let store = Arc::clone(&self.store);
+        let owner_id = self.tier_group_id;
+        run_detached_if_attached(move || store.clear_tier_groups(owner_id));
+        let (had_entries_or_tickets, retained) = {
+            let mut state = self.state.lock();
+            let had = !state.owned_ids.is_empty() || !state.streams.is_empty();
+            state.owned_ids.clear();
+            let mut retained = Vec::new();
+            for (_, mut pending) in state.streams.drain() {
+                pending.drain_all(&mut retained);
+            }
+            (had, retained)
+        };
+        if had_entries_or_tickets || !retained.is_empty() {
+            // Tier-1 leak-over-UAF: GPU quiescence failed during teardown, so disarm `Drop`
+            // and retain `HostStore` + destination buffers rather than deadlocking on leaked
+            // `EntryReadLease`s or freeing memory under active GPU work.
+            std::mem::forget(Arc::clone(&self.store));
+            std::mem::forget(retained);
+        }
+    }
+
     fn unregister_selected(&self, py: Python<'_>, filter: Option<Vec<u64>>) -> PyResult<()> {
         if filter.as_ref().is_some_and(Vec::is_empty) {
             return Ok(());
@@ -800,25 +826,8 @@ impl PyEntryGuard {
         self.unregister_selected(py, None)
     }
 
-    fn leak(&self, py: Python<'_>) {
-        self.clear_tier_groups(py);
-        let (had_entries_or_tickets, retained) = {
-            let mut state = self.state.lock();
-            let had = !state.owned_ids.is_empty() || !state.streams.is_empty();
-            state.owned_ids.clear();
-            let mut retained = Vec::new();
-            for (_, mut pending) in state.streams.drain() {
-                pending.drain_all(&mut retained);
-            }
-            (had, retained)
-        };
-        if had_entries_or_tickets || !retained.is_empty() {
-            // Tier-1 leak-over-UAF: GPU quiescence failed during explicit teardown, so disarm
-            // `Drop` and retain `HostStore` + destination buffers rather than deadlocking on
-            // leaked `EntryReadLease`s or freeing memory under active GPU work.
-            std::mem::forget(Arc::clone(&self.store));
-            std::mem::forget(retained);
-        }
+    fn leak(&self) {
+        self.leak_guard();
     }
 
     fn has_pending_tickets(&self) -> bool {

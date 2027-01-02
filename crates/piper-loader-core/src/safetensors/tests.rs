@@ -1016,4 +1016,25 @@ fn strided2d_single_run_subslice_multi_row_stride_and_gather_symmetry() {
         .slice_gather_elements(&[1, 4], &[3, 2], vec![5])
         .unwrap();
     assert_eq!(read_u16s(&gather_from_gather), vec![2, 12, 13, 14, 31]);
+
+    // 5. Overlapping / zero-stride gathers stay `Gather` (never Strided2D with stride < run),
+    //    and degenerate 0-element shapes with large non-zero dims compute `numel() == 0` safely.
+    let repeated = w0
+        .slice_gather_elements(&[0, 0], &[4, 4], vec![2, 4])
+        .unwrap();
+    assert!(matches!(
+        repeated.segments[0].layout,
+        SliceLayout::Gather { .. }
+    ));
+    assert_eq!(read_u16s(&repeated), vec![0, 1, 2, 3, 0, 1, 2, 3]);
+    let zero_part = FileTensor {
+        segments: std::sync::Arc::clone(&w0.segments),
+        nbytes: 0,
+        dtype: DType::U16,
+        shape: vec![1usize << 62, 0],
+    };
+    let stacked_zero =
+        FileTensor::stack(&[&zero_part, &zero_part, &zero_part, &zero_part], 0).unwrap();
+    assert_eq!(stacked_zero.numel(), 0);
+    assert_eq!(stacked_zero.narrow(0, 1, 2).unwrap().numel(), 0);
 }

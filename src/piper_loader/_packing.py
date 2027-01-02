@@ -190,6 +190,6 @@ def build_strided_view(byte_buffer: torch.Tensor, field: PackedField) -> torch.T
         raise ValueError(
             f"Field {field.name!r} alignment incompatible with dtype {field.dtype} ({element_bytes}B)."
         )
-    return byte_buffer[:, field.offset : field.offset + field.field_bytes].view(field.dtype).view(
-        num_slots, *field.shape
-    )
+    sliced = byte_buffer[:, field.offset : field.offset + field.field_bytes]
+    typed = sliced if field.dtype is byte_buffer.dtype else sliced.view(field.dtype)
+    return typed.view(num_slots, *field.shape)

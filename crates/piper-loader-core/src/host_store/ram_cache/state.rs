@@ -66,6 +66,7 @@ pub(super) struct CachedSpan {
     pub(super) kind: ResidencyKind,
     pub(super) in_flight: Vec<TicketLease>,
     pub(super) active_readers: u32,
+    pub(super) leaked: bool,
     pub(super) lru_generation: u64,
 }
 
@@ -82,6 +83,7 @@ impl CachedSpan {
             kind,
             in_flight: Vec::new(),
             active_readers: 0,
+            leaked: false,
             lru_generation,
         }
     }
@@ -111,11 +113,11 @@ impl CachedSpan {
             self.in_flight.push(TicketLease::new(ring, stream, ticket));
         }
         self.in_flight
-            .retain(|l| l.matches(ring, stream) || !l.is_complete().unwrap_or(false));
+            .retain(|l| l.matches(ring, stream) || !l.is_known_complete());
     }
 
     pub(super) fn is_idle(&mut self) -> Result<bool> {
-        if self.active_readers > 0 {
+        if self.active_readers > 0 || self.leaked {
             return Ok(false);
         }
         let mut i = 0;
@@ -130,7 +132,7 @@ impl CachedSpan {
     }
 
     pub(super) fn is_idle_no_gpu_api(&mut self) -> bool {
-        if self.active_readers > 0 {
+        if self.active_readers > 0 || self.leaked {
             return false;
         }
         self.in_flight.retain(|l| !l.is_known_complete());

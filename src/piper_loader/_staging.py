@@ -77,6 +77,7 @@ class _MailboxRing:
     stager: _core.MailboxStager | None
     mailbox: HostMailbox | None
     vram_bytes: int
+    orphaned: bool = False
 
 
 def require_open_mailbox(mailbox: MailboxHandle | None, label: str) -> MailboxHandle:
@@ -101,13 +102,13 @@ def get_current_stream_handle(device: torch.device) -> int:
 
 def is_current_stream_capturing(runtime: GpuRuntime | None, device: torch.device) -> bool:
     """Return True when `device`'s current stream (or `FakeGpuRuntime`) is recording a CUDA/HIP Graph."""
-    if runtime is None:
+    if runtime is None or device.type not in ("cuda", "cpu"):
         return False
+    if runtime.backend == "fake":
+        return runtime.is_stream_capturing(0)
     if device.type == "cuda":
         with enter_device_context(device):
             return runtime.is_stream_capturing(get_current_stream_handle(device))
-    if device.type == "cpu" and runtime.backend == "fake":
-        return runtime.is_stream_capturing(0)
     return False
 
 
@@ -120,7 +121,7 @@ class EagerStreamTracker:
     """Serialize alternating eager CUDA/HIP streams onto one `HostMailbox` (zero events in capture)."""
 
     def __init__(self, device: torch.device) -> None:
-        self._device = device
+        self._device = resolve_device(device)
         self._stream_handle: int | None = None
         self._done_event: torch.cuda.Event | None = None
 
@@ -260,10 +261,9 @@ def transfer_tensors(
     if is_plain_cpu:
         for entry_id, buffer in zip(entry_ids, buffers, strict=True):
             if int(buffer.nbytes) > 0:
-                buffer.zero_()
                 store._read_cpu_region((entry_id,), buffer, (0,))
         return 0
-    resolved_keep_alive = buffers if (guard is not None and keep_alive is None) else keep_alive
+    resolved_keep_alive = buffers if (keep_alive is None and (guard is not None or synchronize)) else keep_alive
     return store._transfer_batch_to_gpu(
         entry_ids,
         resolved_pointers,
@@ -280,7 +280,7 @@ class StreamPair:
     """Lazily initialized dedicated copy CUDA stream + fork event for one offloader."""
 
     def __init__(self, device: torch.device) -> None:
-        self.device = device
+        self.device = resolve_device(device)
         self._cuda: tuple[torch.cuda.Stream, torch.cuda.Event] | None = None
 
     @property
@@ -354,9 +354,9 @@ class MailboxHandle:
         num_rings: int = 1,
     ) -> None:
         num_slots = 2
+        resolved_device = resolve_device(device)
         self.runtime = runtime
-        self.device = device
-        self._guard = guard
+        self.device = resolved_device
         requested_rings = max(1, int(num_rings))
         bounce_entry_bytes = sum(align_up(max(int(slab_bytes), 64), 64) for slab_bytes in max_slab_bytes)
         self.max_entries = compute_mailbox_max_entries(
@@ -394,21 +394,23 @@ class MailboxHandle:
 
         rings: list[_MailboxRing] = []
         try:
-            if device.type == "cuda":
-                with torch.inference_mode(False), enter_device_context(device):
+            if resolved_device.type == "cuda":
+                with torch.inference_mode(False), enter_device_context(resolved_device):
                     for _ in range(requested_rings):
-                        ring = self._open_cuda_ring(runtime, device, _make_stager, guard)
+                        ring = self._open_cuda_ring(runtime, resolved_device, _make_stager, guard)
                         rings.append(ring)
                         if ring.stager is None:
                             # FakeTensorMode / torch.compile tracing: 1 handle suffices.
                             break
-            elif device.type == "meta":
+            elif resolved_device.type == "meta":
                 with torch.inference_mode(False):
                     ring_pointer = torch.zeros((1,), dtype=torch.int64, device="meta")
                     rings.append(
-                        _MailboxRing(None, HostMailbox(device=device, ring_ptr=ring_pointer, specs=self.specs), 0)
+                        _MailboxRing(
+                            None, HostMailbox(device=resolved_device, ring_ptr=ring_pointer, specs=self.specs), 0
+                        )
                     )
-            elif device.type == "cpu" and runtime is not None and runtime.backend == "fake":
+            elif resolved_device.type == "cpu" and runtime is not None and runtime.backend == "fake":
                 for _ in range(requested_rings):
                     stager = _make_stager(0)
                     rings.append(_MailboxRing(stager, None, 0))
@@ -440,7 +442,8 @@ class MailboxHandle:
             )
         if runtime is None:
             raise ValueError("Live CUDA/HIP MailboxHandle requires a GpuRuntime.")
-        stager = make_stager(0 if device.index is None else int(device.index))
+        assert device.index is not None
+        stager = make_stager(int(device.index))
         try:
             ring_pointer.fill_(pack_u64_to_i64(stager.ring_device_pointer))
             mailbox = HostMailbox(device=device, ring_ptr=ring_pointer, specs=self.specs)
@@ -462,11 +465,11 @@ class MailboxHandle:
 
     @property
     def num_free_rings(self) -> int:
-        return len(self._rings) - len(self._in_flight)
+        return sum(not ring.orphaned for ring in self._rings) - len(self._in_flight)
 
     @property
     def can_pipeline(self) -> bool:
-        return len(self._rings) >= 2
+        return sum(not ring.orphaned for ring in self._rings) >= 2
 
     @property
     def has_pending(self) -> bool:
@@ -540,12 +543,20 @@ class MailboxHandle:
             if ring.stager is not None:
                 ring.stager.validate_status()
 
+    def _complete_one(self, ring: _MailboxRing, finish: Callable[[], object]) -> None:
+        try:
+            with torch.inference_mode(False), enter_device_context(self.device):
+                finish()
+        except BaseException:
+            ring.orphaned = True
+            raise
+
     def finish_next(self) -> bool:
         """Complete the oldest pending non-blocking exchange in FIFO order."""
         if not self._in_flight:
             return False
-        _, finish = self._in_flight.popleft()
-        finish()
+        ring, finish = self._in_flight.popleft()
+        self._complete_one(ring, finish)
         return True
 
     def drain_pending(self, *, exception_active: bool = False) -> None:
@@ -553,44 +564,29 @@ class MailboxHandle:
 
         def _iter_pending() -> Iterator[Callable[[], object]]:
             while self._in_flight:
-                yield self._in_flight.popleft()[1]
+                ring, finish = self._in_flight.popleft()
+                yield partial(self._complete_one, ring, finish)
 
         with with_error_suppressed(exception_active):
             run_best_effort(_iter_pending())
 
+    def _drain_ring(self, ring: _MailboxRing) -> None:
+        if ring.stager is None:
+            return
+        if ring.orphaned:
+            ring.stager.validate_status()
+            raise RuntimeError("HostMailbox ring has an orphaned incomplete async exchange.")
+        ring.stager.drain()
+
     def drain(self) -> None:
         """Complete pending async exchanges, synchronize GPU + worker cleanup, and check faults."""
-        failed_rings: set[int] = set()
         steps: list[Callable[[], object]] = []
         while self._in_flight:
             ring, finish = self._in_flight.popleft()
-
-            def _complete(
-                _ring: _MailboxRing = ring,
-                _finish: Callable[[], object] = finish,
-            ) -> None:
-                try:
-                    with torch.inference_mode(False), enter_device_context(self.device):
-                        _finish()
-                except BaseException:
-                    failed_rings.add(id(_ring))
-                    raise
-
-            steps.append(_complete)
+            steps.append(partial(self._complete_one, ring, finish))
         for ring in self._rings:
             if ring.stager is not None:
-                stager = ring.stager
-
-                def _drain_ring(
-                    _ring: _MailboxRing = ring,
-                    _stager: _core.MailboxStager = stager,
-                ) -> None:
-                    if id(_ring) in failed_rings:
-                        _stager.validate_status()
-                    else:
-                        _stager.drain()
-
-                steps.append(_drain_ring)
+                steps.append(partial(self._drain_ring, ring))
         run_best_effort(steps)
 
     def _validate_fetch_slabs(
@@ -659,16 +655,14 @@ class MailboxHandle:
 
     def _acquire_free_ring(self) -> tuple[int, _MailboxRing]:
         num_rings = len(self._rings)
-        if num_rings == 1:
-            if self._in_flight:
-                raise RuntimeError("HostMailbox already has a pending non-blocking exchange in flight.")
-            return 0, self._rings[0]
         for offset in range(num_rings):
             ring_index = (self._next_ring + offset) % num_rings
             ring = self._rings[ring_index]
-            if not any(in_flight_ring is ring for in_flight_ring, _ in self._in_flight):
+            if not ring.orphaned and not any(in_flight_ring is ring for in_flight_ring, _ in self._in_flight):
                 self._next_ring = (ring_index + 1) % num_rings
                 return ring_index, ring
+        if any(ring.orphaned for ring in self._rings):
+            raise RuntimeError("HostMailbox ring is unavailable after an incomplete async exchange.")
         raise RuntimeError("HostMailbox already has a pending non-blocking exchange in flight.")
 
     def _dispatch_stage(
@@ -766,23 +760,25 @@ class MailboxHandle:
                 f"is_async fetch_slabs requires num_entries ({requested_count}) <= max_entries ({self.max_entries})."
             )
         count = self._validate_fetch_slabs(slabs, ids_int32, requested_count, expected_device=self.device)
+        ids_flat = ids_int32 if ids_int32.ndim == 1 else ids_int32.reshape(-1)
         resolved_num_ops = num_operations
         if resolved_num_ops is None and self.mailbox is not None:
             with torch.inference_mode(False):
                 resolved_num_ops = torch.full((1,), count, dtype=torch.int32, device=self.device)
         anchored = (
-            (*keep_alive, ids_int32, resolved_num_ops)
+            (*keep_alive, ids_int32, ids_flat, resolved_num_ops)
             if keep_alive and resolved_num_ops is not None
             else keep_alive
         )
         plan = (
-            ExchangePlan(num_ops=resolved_num_ops, fetch_items=ids_int32)
+            ExchangePlan(num_ops=resolved_num_ops, fetch_items=ids_flat)
             if resolved_num_ops is not None
             else None
         )
         self._dispatch_stage(
             slabs,
             plan,
+            slice_range=(0, count),
             tag=tag,
             keep_alive=anchored,
             is_async=is_async,
@@ -929,20 +925,8 @@ class MailboxHandle:
     def close(self) -> None:
         rings = self._rings
         self._rings = ()
-        first_error: BaseException | None = None
         try:
-            for ring in rings:
-                if ring.stager is None:
-                    continue
-                try:
-                    ring.stager.close()
-                except BaseException as error:  # noqa: BLE001 - leak-over-UAF close across all rings
-                    # Tier-1 leak-over-UAF: MailboxStager::close() leaked EntryReadLeases on GPU
-                    # sync failure, so poison EntryGuard immediately to prevent unregister hangs.
-                    if self._guard is not None:
-                        self._guard.leak()
-                    if first_error is None:
-                        first_error = error
+            run_best_effort(ring.stager.close for ring in rings if ring.stager is not None)
         finally:
             self._in_flight.clear()
             self._next_ring = 0
@@ -950,5 +934,3 @@ class MailboxHandle:
             self._tag_map.clear()
             self._segment_controls.clear()
             self._segmented_stages.clear()
-        if first_error is not None:
-            raise first_error

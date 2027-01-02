@@ -570,8 +570,8 @@ def stream_blocks[T: nn.Module](
                 ):
                     yield module
         completed = True
-    except BaseException:
-        exception_active = True
+    except BaseException as exc:
+        exception_active = not isinstance(exc, GeneratorExit)
         raise
     finally:
         if not completed:

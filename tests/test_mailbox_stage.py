@@ -728,11 +728,11 @@ def test_mailbox_handle_dual_ring_async_ping_pong_and_close_leak_guard() -> None
         handle._in_flight.append((handle._rings[1], lambda: _fail("second")))
         with pytest.raises(RuntimeError, match="first boom"):
             handle.drain_pending()
-        assert drain_events == ["first", "second"] and not handle.has_pending and handle.num_free_rings == 2
+        assert drain_events == ["first", "second"] and not handle.has_pending and handle.num_free_rings == 0
         drain_events.clear()
         handle._in_flight.append((handle._rings[0], lambda: _fail("suppressed")))
         handle.drain_pending(exception_active=True)
-        assert drain_events == ["suppressed"] and not handle.has_pending and handle.num_free_rings == 2
+        assert drain_events == ["suppressed"] and not handle.has_pending and handle.num_free_rings == 0
 
         # Tier-1 leak-over-UAF: device sync failure during close() poisons EntryGuard across rings
         # so guard.unregister_all() becomes a no-op instead of deadlocking/failing on leased wid.
@@ -998,3 +998,101 @@ def test_mailbox_handle_multi_batch_segmented_stage_full_and_partial_trailing() 
         handle.close()
         for wid in wids:
             host._unregister(wid)
+
+
+def test_mailbox_handle_normalizes_cuda_device_orphans_failed_ring_and_flattens_2d_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unindexed `cuda` normalizes, failed `finish_next()` orphans its ring, and 2-D `ids` flatten cleanly."""
+    _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0, chunk_bytes=4096)
+
+    # 1. Unindexed torch.device("cuda") resolves to cuda:<current_device>.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    h_cuda = MailboxHandle(
+        host.runtime, torch.device("cuda"), store=host, max_entries=8, max_slabs=1, max_slab_bytes=(64,)
+    )
+    try:
+        assert h_cuda.device == torch.device("cuda:0")
+    finally:
+        h_cuda.close()
+
+    # 2. Failed finish_next() marks the ring orphaned so drain() calls validate_status() and re-acquire fails.
+    raw0 = torch.arange(64, dtype=torch.uint8)
+    raw1 = (torch.arange(64, dtype=torch.uint8) + 7) % 251
+    wid0, wid1 = host._register(raw0), host._register(raw1)
+    handle = MailboxHandle(
+        host.runtime, torch.device("cpu"), store=host, max_entries=8, max_slabs=1, max_slab_bytes=(64,), num_rings=1
+    )
+    try:
+        tag = handle.register_weight_slabs([[wid0, wid1]], [64])
+        # 3. 2-D ids tensor flattens cleanly to match count.
+        dst_2d = torch.zeros((2, 64), dtype=torch.uint8)
+        ids_2d = torch.tensor([[0], [1]], dtype=torch.int32)
+        handle.fetch_slabs((dst_2d,), ids_2d, 2, tag)
+        assert torch.equal(dst_2d[0], raw0) and torch.equal(dst_2d[1], raw1)
+
+        events: list[str] = []
+        orig_stager = handle._rings[0].stager
+
+        class _Probe:
+            def drain(self) -> None:
+                events.append("drain")
+
+            def validate_status(self) -> None:
+                events.append("validate")
+
+        try:
+            handle._rings[0].stager = _Probe()  # type: ignore[assignment]
+            handle._in_flight.append(
+                (handle._rings[0], lambda: (_ for _ in ()).throw(RuntimeError("complete fail")))
+            )
+            with pytest.raises(RuntimeError, match="complete fail"):
+                handle.finish_next()
+            assert handle._rings[0].orphaned is True
+            assert not handle.has_pending
+            assert handle.num_free_rings == 0
+            assert not handle.can_pipeline
+            with pytest.raises(RuntimeError, match="orphaned"):
+                handle.drain()
+            assert events == ["validate"]
+            with pytest.raises(RuntimeError, match="incomplete async exchange"):
+                handle.fetch_slabs((dst_2d,), ids_2d, 2, tag)
+        finally:
+            handle._rings[0].stager = orig_stager
+    finally:
+        handle.close()
+        host._unregister(wid0)
+        host._unregister(wid1)
+
+
+def test_mailbox_handle_dual_ring_orphan_and_cpu_fake_guard_leak() -> None:
+    """Dual-ring orphan updates `num_free_rings`/`can_pipeline` and CPU fake poisons `EntryGuard` on sync failure."""
+    _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0, chunk_bytes=4096)
+    dual = MailboxHandle(
+        host.runtime, torch.device("cpu"), store=host, max_entries=8, max_slabs=1, max_slab_bytes=(64,), num_rings=2
+    )
+    try:
+        assert dual.num_free_rings == 2 and dual.can_pipeline
+        dual._in_flight.append((dual._rings[0], lambda: (_ for _ in ()).throw(RuntimeError("ring0 fail"))))
+        with pytest.raises(RuntimeError, match="ring0 fail"):
+            dual.finish_next()
+        assert dual.num_free_rings == 1 and not dual.can_pipeline
+    finally:
+        dual.close()
+
+    rt_fail, host_fail = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0, chunk_bytes=4096)
+    wid_leak = host_fail._register(torch.arange(64, dtype=torch.uint8))
+    guard = host_fail._create_guard(torch.device("cpu"))
+    guard.track_entries([wid_leak])
+    mb_fail = MailboxHandle(
+        rt_fail, torch.device("cpu"), store=host_fail, max_entries=8, max_slabs=1, max_slab_bytes=(64,), guard=guard
+    )
+    rt_fail._raw.set_fake_fail_device_synchronize(True)
+    try:
+        with pytest.raises(RuntimeError, match="synchronize_device"):
+            mb_fail.close()
+    finally:
+        rt_fail._raw.set_fake_fail_device_synchronize(False)
+    # Guard was poisoned by PyMailboxStager::finish_close, so unregister_all() leaves entry registered.
+    guard.unregister_all()
+    assert host_fail._raw.get_entry_bytes(wid_leak) == 64

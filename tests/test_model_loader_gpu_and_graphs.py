@@ -1051,7 +1051,7 @@ def test_live_gpu_strided_prefetch_and_immediate_capture(
 
 @GPU
 def test_live_gpu_hybrid_capture_prefix_guards_and_error_join(tmp_path: Path) -> None:
-    """#61 [P0].1, [P0].3, [P1].2: Live CUDA/HIP Graph prefix scope, capture guards, and error join."""
+    """Live CUDA/HIP Graph prefix scope, capture guards, and error join."""
     device = torch.device("cuda:0")
     torch.manual_seed(9201)
 
@@ -1122,7 +1122,7 @@ def test_live_gpu_hybrid_capture_prefix_guards_and_error_join(tmp_path: Path) ->
 
 @GPU
 def test_live_gpu_meta_adapter_synthesized_keep_alive_shared_graph_pool() -> None:
-    """#61 [P0].2: Live CUDAGraph retains synthesized `{key: None}` LoRA weights across eager + shared pool."""
+    """Live CUDAGraph retains synthesized `{key: None}` LoRA weights across eager + shared pool."""
     device = torch.device("cuda:0")
     torch.manual_seed(9202)
     host = HostStore(GpuRuntime.create_auto(), max_pinned_bytes=8 << 20, max_pageable_bytes=0)

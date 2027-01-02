@@ -483,6 +483,24 @@ pub fn live<'a, 'static>(x: &'a u8) -> &'a u8 { x }
 const TEST_EXPR: usize = { 1 } + crate::test_only::Y;
 #[cfg(test)]
 mod tests { use super::secret; }
+#[cfg(all(test, not(miri)))]
+fn miri_skipped_test_helper() { let _ = hidden_in_all; }
+#[cfg(not(test))]
+fn kept_non_test_fn() {}
+#[cfg(any(test, unix))]
+fn kept_any_fn() {}
+pub struct WithCfgField {
+    #[cfg(test)]
+    pub test_map: HashMap<String, Vec<usize>>,
+    pub kept_field: u32,
+}
+fn init_literal(x: i32, y: i32, z: i32, w: i32) {
+    let _ = S {
+        #[cfg(test)]
+        cmp_field: x < y,
+        kept_lit: z > w,
+    };
+}
 #[derive(Debug)]
 pub struct Kept;
 '''
@@ -494,6 +512,15 @@ pub struct Kept;
     assert "TEST_EXPR" not in tokens
     assert "test_only" not in tokens
     assert "secret" not in tokens
+    assert "miri_skipped_test_helper" not in tokens
+    assert "hidden_in_all" not in tokens
+    assert "test_map" not in tokens
+    assert "HashMap" not in tokens
+    assert "cmp_field" not in tokens
+    assert "kept_non_test_fn" in tokens
+    assert "kept_any_fn" in tokens
+    assert "kept_field" in tokens
+    assert "kept_lit" in tokens
     assert "live" in tokens
     assert "'a" in tokens
     assert "Kept" in tokens

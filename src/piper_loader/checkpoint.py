@@ -33,8 +33,8 @@ from ._packing import require_nonnegative_int as _require_nonnegative_int
 # Trellis `row_offsets`), large enough for >4M int32 rows while blocking OOM DoS.
 _MAX_CPU_VALIDATED_FIELD_BYTES: int = 16 * 1024 * 1024
 
-_PIPER_QUANT_METADATA_KEY: str = "piper_quantization"
-_PIPER_QUANT_FORMAT_VERSION: int = 3
+PIPER_QUANT_METADATA_KEY: str = "piper_quantization"
+PIPER_QUANT_FORMAT_VERSION: int = 3
 _MAX_QUANTIZATION_METADATA_BYTES: int = 16 * 1024 * 1024
 _PIPER_QUANT_ROOT_KEYS: frozenset[str] = frozenset({"format_version", "weights"})
 
@@ -246,8 +246,7 @@ class FileTensor:
                 f"file tensor byte size ({self.nbytes}) exceeds max_bytes limit ({limit})"
             )
         with torch.inference_mode(False):
-            # Zero-init so Rust `&mut [u8]` never observes uninitialized host memory.
-            output = torch.zeros(self.shape, dtype=self.dtype, device="cpu")
+            output = torch.empty(self.shape, dtype=self.dtype, device="cpu")
         self._raw.read_into_pointer(int(output.data_ptr()), int(output.nbytes), limit)
         return output
 
@@ -460,6 +459,16 @@ class QuantizedWeightSpec:
     def ndim(self) -> int:
         """Number of dimensions of the logical unpacked weight."""
         return len(self._logical_meta[0])
+
+    @property
+    def resolved_active_type(self) -> type[torch.Tensor]:
+        """Target active tensor type (`weight_type` when `active_type` is `None`)."""
+        return self.weight_type if self.active_type is None else self.active_type
+
+    @property
+    def needs_transcode(self) -> bool:
+        """Whether this weight must transcode from `weight_type` into `resolved_active_type`."""
+        return self.resolved_active_type is not self.weight_type
 
     def numel(self) -> int:
         """Total logical elements of the unpacked weight."""
@@ -812,7 +821,7 @@ def _build_strict_json_object(pairs: list[tuple[str, object]]) -> dict[str, obje
     for key, value in pairs:
         if key in output:
             raise ValueError(
-                f"Duplicate JSON key {key!r} in {_PIPER_QUANT_METADATA_KEY!r} metadata."
+                f"Duplicate JSON key {key!r} in {PIPER_QUANT_METADATA_KEY!r} metadata."
             )
         output[key] = value
     return output
@@ -820,22 +829,22 @@ def _build_strict_json_object(pairs: list[tuple[str, object]]) -> dict[str, obje
 
 def _reject_json_constant(token: str) -> NoReturn:
     raise ValueError(
-        f"Non-standard JSON constant {token!r} in {_PIPER_QUANT_METADATA_KEY!r} metadata."
+        f"Non-standard JSON constant {token!r} in {PIPER_QUANT_METADATA_KEY!r} metadata."
     )
 
 
-def _decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]:
+def decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]:
     """Strictly decode a `piper_quantization` v3 JSON string via `piper-kernels`."""
     if not isinstance(raw, str):
         raise TypeError(
-            f"{_PIPER_QUANT_METADATA_KEY!r} metadata must be a str; got {type(raw).__name__}."
+            f"{PIPER_QUANT_METADATA_KEY!r} metadata must be a str; got {type(raw).__name__}."
         )
     if (
         len(raw) > _MAX_QUANTIZATION_METADATA_BYTES
         or len(raw.encode("utf-8")) > _MAX_QUANTIZATION_METADATA_BYTES
     ):
         raise ValueError(
-            f"{_PIPER_QUANT_METADATA_KEY!r} metadata exceeds "
+            f"{PIPER_QUANT_METADATA_KEY!r} metadata exceeds "
             f"{_MAX_QUANTIZATION_METADATA_BYTES}-byte limit."
         )
     try:
@@ -845,29 +854,29 @@ def _decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]:
             parse_constant=_reject_json_constant,
         )
     except (json.JSONDecodeError, RecursionError) as error:
-        raise ValueError(f"Invalid {_PIPER_QUANT_METADATA_KEY!r} JSON document: {error}") from error
+        raise ValueError(f"Invalid {PIPER_QUANT_METADATA_KEY!r} JSON document: {error}") from error
 
     if not isinstance(document, dict):
-        raise ValueError(f"{_PIPER_QUANT_METADATA_KEY!r} document must be a JSON object.")
+        raise ValueError(f"{PIPER_QUANT_METADATA_KEY!r} document must be a JSON object.")
     if document.keys() != _PIPER_QUANT_ROOT_KEYS:
         raise ValueError(
-            f"{_PIPER_QUANT_METADATA_KEY!r} document must contain only "
+            f"{PIPER_QUANT_METADATA_KEY!r} document must contain only "
             f"{sorted(_PIPER_QUANT_ROOT_KEYS)}; got {sorted(document.keys())}."
         )
     version = document["format_version"]
-    if type(version) is not int or version != _PIPER_QUANT_FORMAT_VERSION:
+    if type(version) is not int or version != PIPER_QUANT_FORMAT_VERSION:
         raise ValueError(
-            f"{_PIPER_QUANT_METADATA_KEY!r} document must declare "
-            f"format_version={_PIPER_QUANT_FORMAT_VERSION}; got {version!r}."
+            f"{PIPER_QUANT_METADATA_KEY!r} document must declare "
+            f"format_version={PIPER_QUANT_FORMAT_VERSION}; got {version!r}."
         )
     weights = document["weights"]
     if not isinstance(weights, dict) or not weights:
-        raise ValueError(f"{_PIPER_QUANT_METADATA_KEY!r} document must declare non-empty 'weights'.")
+        raise ValueError(f"{PIPER_QUANT_METADATA_KEY!r} document must declare non-empty 'weights'.")
 
     decoded: dict[str, WeightMetadataSpec] = {}
     for key, leaf in weights.items():
         if not isinstance(key, str) or not key:
-            raise ValueError(f"{_PIPER_QUANT_METADATA_KEY!r} weight keys must be non-empty strings.")
+            raise ValueError(f"{PIPER_QUANT_METADATA_KEY!r} weight keys must be non-empty strings.")
         try:
             decoded[key] = decode_weight_metadata(leaf)
         except (TypeError, ValueError) as error:
@@ -875,19 +884,19 @@ def _decode_checkpoint_quantization(raw: str) -> dict[str, WeightMetadataSpec]:
     return decoded
 
 
-def _encode_checkpoint_quantization(
+def encode_checkpoint_quantization(
     weights: Mapping[str, QuantizedWeight | WeightMetadataSpec],
 ) -> str:
     """Encode a deterministic `piper_quantization` v3 JSON envelope via `piper-kernels`."""
     if not weights:
-        raise ValueError("_encode_checkpoint_quantization() requires at least one quantized weight.")
+        raise ValueError("encode_checkpoint_quantization() requires at least one quantized weight.")
     for key in weights:
         if not isinstance(key, str) or not key:
-            raise ValueError(f"{_PIPER_QUANT_METADATA_KEY!r} weight keys must be non-empty strings.")
+            raise ValueError(f"{PIPER_QUANT_METADATA_KEY!r} weight keys must be non-empty strings.")
     encoded_leaves = {key: encode_weight_metadata(weights[key]) for key in sorted(weights)}
     encoded = json.dumps(
         {
-            "format_version": _PIPER_QUANT_FORMAT_VERSION,
+            "format_version": PIPER_QUANT_FORMAT_VERSION,
             "weights": encoded_leaves,
         },
         ensure_ascii=True,
@@ -898,7 +907,7 @@ def _encode_checkpoint_quantization(
     # `ensure_ascii=True` guarantees UTF-8 byte length equals `len(encoded)`.
     if len(encoded) > _MAX_QUANTIZATION_METADATA_BYTES:
         raise ValueError(
-            f"{_PIPER_QUANT_METADATA_KEY!r} metadata exceeds "
+            f"{PIPER_QUANT_METADATA_KEY!r} metadata exceeds "
             f"{_MAX_QUANTIZATION_METADATA_BYTES}-byte limit; "
             "export per-shard headers for very large checkpoints."
         )
@@ -910,16 +919,16 @@ def _merge_shard_quantization(index: SafetensorsIndex) -> dict[str, WeightMetada
     merged: dict[str, WeightMetadataSpec] = {}
     seen_raw: set[str] = set()
     for shard_path, shard_metadata in index.shard_metadata.items():
-        raw = shard_metadata.get(_PIPER_QUANT_METADATA_KEY)
+        raw = shard_metadata.get(PIPER_QUANT_METADATA_KEY)
         if raw is None or raw in seen_raw:
             continue
-        shard_specs = _decode_checkpoint_quantization(raw)
+        shard_specs = decode_checkpoint_quantization(raw)
         seen_raw.add(raw)
         for key, spec in shard_specs.items():
             existing = merged.get(key)
             if existing is not None and existing != spec:
                 raise ValueError(
-                    f"Conflicting {_PIPER_QUANT_METADATA_KEY!r} metadata for {key!r} "
+                    f"Conflicting {PIPER_QUANT_METADATA_KEY!r} metadata for {key!r} "
                     f"in shard {shard_path.name!r}: {spec!r} != {existing!r}."
                 )
             merged[key] = spec
@@ -965,7 +974,7 @@ def _extract_weight_storage(
     )
 
 
-def _fold_quantized_checkpoint(
+def fold_quantized_checkpoint(
     state: Mapping[str, CheckpointValue],
     quantized: Mapping[str, WeightMetadataSpec],
 ) -> dict[str, CheckpointValue]:
@@ -1003,7 +1012,7 @@ def open_checkpoint(
     )
     raw_state: dict[str, CheckpointValue] = dict(index.items())
     quantized = _merge_shard_quantization(index)
-    return _fold_quantized_checkpoint(raw_state, quantized)
+    return fold_quantized_checkpoint(raw_state, quantized)
 
 
 def unfold_quantized_checkpoint(
@@ -1049,4 +1058,4 @@ def unfold_quantized_checkpoint(
 
     if not quantized:
         return flat_tensors, {}
-    return flat_tensors, {_PIPER_QUANT_METADATA_KEY: _encode_checkpoint_quantization(quantized)}
+    return flat_tensors, {PIPER_QUANT_METADATA_KEY: encode_checkpoint_quantization(quantized)}

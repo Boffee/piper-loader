@@ -1802,7 +1802,7 @@ def test_gpu_state_cache_duplicate_heavy_and_overflow_max_ops() -> None:
 
 
 def test_state_cache_cpu_ignores_max_pinned_bytes_when_runtime_is_none() -> None:
-    """#60 [P1].4: `device='cpu'` (`runtime=None`) ignores `max_pinned_bytes` in `_max_host_entries`."""
+    """`device='cpu'` (`runtime=None`) ignores `max_pinned_bytes` in `_max_host_entries`."""
     import mmap
 
     entry_bytes = 64
@@ -1889,5 +1889,40 @@ def test_state_cache_validates_mailbox_before_planning_without_duplicate_checks(
             with pytest.raises(RuntimeError, match="latched mailbox fault"):
                 op()
             assert events == ["validate"]
+    finally:
+        cache.close()
+
+
+def test_state_cache_rejects_step_boundary_mutations_during_capture() -> None:
+    """`StateCache` rejects `load`/`delete`/`reset`/`unload`/`close` while Graph capture is active."""
+    rt = GpuRuntime.create_fake()
+    cache = StateCache(
+        {"k": ((4, 8), torch.float32)},
+        max_entries=16,
+        max_active=4,
+        device="cpu",
+        runtime=rt,
+    )
+    try:
+        cache.load()
+        ids = torch.tensor([0, 1], dtype=torch.int32)
+        src = {"k": torch.randn((2, 4, 8), dtype=torch.float32)}
+        cache.put(ids, src)
+        rt._raw.set_fake_capturing(True)
+        try:
+            for op in (
+                lambda: cache.load(max_vram_bytes=None),
+                lambda: cache.delete([0]),
+                cache.reset,
+                cache.unload,
+                cache.close,
+            ):
+                with pytest.raises(RuntimeError, match="CUDA/HIP Graph capture"):
+                    op()
+            assert cache.is_loaded and not cache.is_closed
+        finally:
+            rt._raw.set_fake_capturing(False)
+        slots = cache.fetch(ids)
+        torch.testing.assert_close(cache.views["k"][slots], src["k"])
     finally:
         cache.close()

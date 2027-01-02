@@ -431,7 +431,10 @@ impl MailboxStager {
                 // `validate_status()` below decodes and latches the fault after unlocking.
                 let has_fault =
                     unsafe { self.shared.get_fault_atomic() }.load(Ordering::Acquire) != 0;
-                if has_fault || self.shared.is_aborting() {
+                if has_fault
+                    || self.shared.is_stopped()
+                    || self.shared.latched_error.get().is_some()
+                {
                     break;
                 }
                 self.shared
@@ -439,7 +442,13 @@ impl MailboxStager {
                     .wait_for(&mut lock, Duration::from_millis(1));
             }
         }
-        self.validate_status()
+        self.validate_status()?;
+        if self.shared.completed_sequence.load(Ordering::Acquire) < max_request {
+            return Err(LoaderError::State(
+                "MailboxStager closed before drain completed".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Register a target under a fresh monotonic positive `tag` (`1, 2, ...`).

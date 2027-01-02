@@ -192,7 +192,7 @@ class SliceOffloadRuntime:
         can_single_lookahead = (
             not use_copy
             and self.device.type == "cuda"
-            and self.mailbox.num_rings >= 2
+            and self.mailbox.can_pipeline
             and even_scratch
             and (num_scratch // 2) <= self.mailbox.max_entries
         )
@@ -204,7 +204,7 @@ class SliceOffloadRuntime:
         can_pipeline_copy = (
             use_copy
             and use_double_buffer
-            and self.mailbox.num_rings >= 2
+            and self.mailbox.can_pipeline
             and wave_slots <= self.mailbox.max_entries
             and max_waves >= 2
         )
@@ -222,22 +222,6 @@ class SliceOffloadRuntime:
             stream_ctx,
         ):
             yield
-
-    def _run_on_copy_stream(self, compute_stream: torch.cuda.Stream, work: Callable[[], object]) -> None:
-        assert self.streams is not None
-        streams = self.streams
-        with enter_device_context(self.device):
-            streams.plan_ready.record(compute_stream)
-            streams.copy_stream.wait_event(streams.plan_ready)
-            try:
-                with torch.cuda.stream(streams.copy_stream):
-                    work()
-                    streams.wave_ready[0].record(streams.copy_stream)
-            except BaseException:
-                with contextlib.suppress(BaseException):
-                    streams.copy_join.record(streams.copy_stream)
-                    compute_stream.wait_event(streams.copy_join)
-                raise
 
     def _record_control_d2h(self, plan: ExchangePlan, stream: torch.cuda.Stream) -> None:
         if self.control_d2h is not None:
@@ -270,25 +254,32 @@ class SliceOffloadRuntime:
             wave.plan, self.directory, index, out=self.wave_maps[buffer_index], double_buffer=wave.use_double_buffer
         )
 
+    def _fork_copy_stream(
+        self, streams: WaveStreams, compute_stream: torch.cuda.Stream, wave: _WavePlan
+    ) -> None:
+        if not wave.on_copy_stream:
+            streams.plan_ready.record(compute_stream)
+            streams.copy_stream.wait_event(streams.plan_ready)
+            wave.on_copy_stream = True
+
     def _start_wave0(self, wave: _WavePlan, *, capturing: bool) -> None:
         if wave.started or wave.max_misses <= 0:
             return
         wave.started = True
         if self.streams is not None and wave.compute_stream is not None:
             streams = self.streams
-
-            def _stage() -> None:
-                if not capturing:
-                    self._record_control_d2h(wave.plan, streams.copy_stream)
-                if wave.can_pipeline_copy:
-                    self._push_wave(wave, 0)
-                    self._push_wave(wave, 1)
-                    self._finish_wave_into(wave, 0, 0)
-                else:
-                    self._stage_wave(wave, 0, 0)
-
-            self._run_on_copy_stream(wave.compute_stream, _stage)
-            wave.on_copy_stream = True
+            with enter_device_context(self.device):
+                self._fork_copy_stream(streams, wave.compute_stream, wave)
+                with torch.cuda.stream(streams.copy_stream):
+                    if not capturing:
+                        self._record_control_d2h(wave.plan, streams.copy_stream)
+                    if wave.can_pipeline_copy:
+                        self._push_wave(wave, 0)
+                        self._push_wave(wave, 1)
+                        self._finish_wave_into(wave, 0, 0)
+                    else:
+                        self._stage_wave(wave, 0, 0)
+                    streams.wave_ready[0].record(streams.copy_stream)
             return
 
         with enter_device_context(self.device):
@@ -310,10 +301,7 @@ class SliceOffloadRuntime:
     ) -> None:
         next_index = (index + 1) & 1
         with enter_device_context(self.device):
-            if not wave.on_copy_stream:
-                streams.plan_ready.record(compute_stream)
-                streams.copy_stream.wait_event(streams.plan_ready)
-                wave.on_copy_stream = True
+            self._fork_copy_stream(streams, compute_stream, wave)
             with torch.cuda.stream(streams.copy_stream):
                 if wave.can_pipeline_copy:
                     if not self.mailbox.has_pending:
@@ -403,6 +391,13 @@ class SliceOffloadRuntime:
 
             num_waves = self._resolve_num_waves(wave, capturing=capturing)
             for index in range(num_waves):
+                if (
+                    wave.compute_stream is not None
+                    and get_current_stream_handle(self.device) != int(wave.compute_stream.cuda_stream)
+                ):
+                    raise RuntimeError(
+                        "stream_slices() must stay on the same CUDA/HIP stream that entered it."
+                    )
                 buffer_index = self._prepare_wave_step(wave, index, num_waves)
                 yield views, ids, self.wave_maps[buffer_index][start:end], True
                 if wave.use_double_buffer and self.streams is not None and wave.compute_stream is not None:
@@ -441,9 +436,20 @@ class SliceOffloadRuntime:
         if max_misses <= 0:
             return None
         if self.streams is not None and compute_stream is not None:
-            ready = self.streams.wave_ready[0]
-            self._run_on_copy_stream(compute_stream, lambda: self.stage_slices(plan, 0, max_misses, 0))
-            return lambda _exc: compute_stream.wait_event(ready)
+            streams = self.streams
+            with enter_device_context(self.device):
+                streams.plan_ready.record(compute_stream)
+                streams.copy_stream.wait_event(streams.plan_ready)
+                try:
+                    with torch.cuda.stream(streams.copy_stream):
+                        self.stage_slices(plan, 0, max_misses, 0)
+                        streams.wave_ready[0].record(streams.copy_stream)
+                except BaseException:
+                    with contextlib.suppress(BaseException):
+                        streams.copy_join.record(streams.copy_stream)
+                        compute_stream.wait_event(streams.copy_join)
+                    raise
+            return lambda _exc: compute_stream.wait_event(streams.wave_ready[0])
         if max_misses <= self.mailbox.max_entries:
             with enter_device_context(self.device):
                 self.stage_slices(plan, 0, max_misses, 0, is_async=True)
@@ -582,7 +588,7 @@ def open_offload_runtime(
             (1,),
             dtype=torch.int32,
             device="meta" if device.type == "meta" else "cpu",
-            pin_memory=device.type == "cuda",
+            pin_memory=device.type == "cuda" and torch.cuda.is_available(),
         )
 
     mailbox = MailboxHandle(

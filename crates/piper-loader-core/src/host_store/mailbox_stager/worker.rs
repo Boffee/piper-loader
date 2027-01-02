@@ -301,6 +301,15 @@ impl<'a> ActiveExchange<'a> {
         }
     }
 
+    fn leak_permanently(&mut self, store: Option<&HostStore>) {
+        if let Some(host_store) = store {
+            EntryReadLease::leak_all(host_store.cache(), &mut self.read_leases);
+        }
+        if self.state.is_active() {
+            std::mem::forget(std::mem::take(&mut self.state));
+        }
+    }
+
     fn finish_after_done(&mut self, shared: &SharedState) -> Result<()> {
         if self.state.is_active() {
             return HostStateMap::commit_exchange(
@@ -500,7 +509,7 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
         if !unsafe { wait_for_done_sequence(&shared, slot, expected_sequence) } {
             shared.wait_until_stopped();
             if shared.is_leaked() {
-                std::mem::forget(active);
+                active.leak_permanently(shared.store.as_deref());
             } else {
                 active.abort_before_ack(shared.store.as_deref());
             }

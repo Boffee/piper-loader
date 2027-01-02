@@ -548,7 +548,7 @@ def test_live_2gpu_hip_or_cuda_graph_capture_and_poison_reset(transport: str) ->
 def test_collective_group_validates_runtime_and_flush_stream_type(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#60 [P2].2: Reject non-GpuRuntime in __init__ and bool/non-int stream in flush_stream."""
+    """Reject non-GpuRuntime in __init__ and bool/non-int stream in flush_stream."""
     _stub_cuda_platform(monkeypatch, platform="linux", capability=(12, 0))
     with pytest.raises(TypeError, match="GpuRuntime"):
         CollectiveGroup(["cuda:0", "cuda:1"], runtime="not_a_runtime")  # type: ignore[arg-type]
@@ -563,3 +563,29 @@ def test_collective_group_validates_runtime_and_flush_stream_type(
                 group.flush_stream(0, stream="0")  # type: ignore[arg-type]
         finally:
             group.close()
+
+
+def test_collective_group_rejects_capture_and_leaks_via_guard_on_init_sync_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`CollectiveGroup.__init__` rejects Graph capture and leaks host buffers via guard if init sync fails."""
+    _stub_cuda_platform(monkeypatch, platform="linux", capability=(12, 0))
+    rt_cap = GpuRuntime.create_fake()
+    rt_cap._raw.set_fake_capturing(True)
+    try:
+        with FakeTensorMode(), pytest.raises(RuntimeError, match="CUDA/HIP Graph capture"):
+            CollectiveGroup(["cuda:0", "cuda:1"], transport="host_mapped", runtime=rt_cap)
+        assert rt_cap._get_fake_stats()["live_mapped_allocations"] == 0
+    finally:
+        rt_cap._raw.set_fake_capturing(False)
+
+    # When initial device synchronization fails after allocating host_mapped buffers,
+    # DeviceSynchronizeGuard owns the leak-over-UAF contract (no unsynchronized _close_host_buffers).
+    rt_sync = GpuRuntime.create_fake()
+    rt_sync._raw.set_fake_fail_device_synchronize(True)
+    try:
+        with FakeTensorMode(), pytest.raises(RuntimeError, match="synchronize_device"):
+            CollectiveGroup(["cuda:0", "cuda:1"], transport="host_mapped", runtime=rt_sync)
+        assert rt_sync._get_fake_stats()["live_mapped_allocations"] == 4
+    finally:
+        rt_sync._raw.set_fake_fail_device_synchronize(False)

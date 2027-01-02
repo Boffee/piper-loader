@@ -590,12 +590,11 @@ def test_quantized_weight_spec_active_type_and_inference_mode_probe() -> None:
 
     q = torch.zeros((4, 4), dtype=torch.uint8)
     spec = QuantizedWeightSpec(weight_type=_PropWrapper, storage={"q": q}, metadata={}, active_type=_Active)
-    assert not hasattr(spec, "resolved_active_type")
-    assert not hasattr(spec, "needs_transcode")
+    assert spec.resolved_active_type is _Active
+    assert spec.needs_transcode is True
 
-    from piper_loader._quantized import register_quantized, resolve_active_type
+    from piper_loader._quantized import register_quantized
 
-    assert resolve_active_type(spec) is _Active
     _, host = _fake_stack()
     with torch.inference_mode():
         reg = register_quantized(host, spec)
@@ -1040,10 +1039,8 @@ def test_host_store_create_guard_normalizes_unindexed_cuda(monkeypatch: pytest.M
 
 
 def test_entry_guard_watermark_pruning_after_unpinned_and_synced_transfers() -> None:
-    """#59 [P2].7: Host-synced unpinned transfer and explicit synchronize_ticket prune EntryGuard immediately."""
+    """Host-synced unpinned transfer and explicit synchronize_ticket prune EntryGuard immediately."""
     rt, host = _fake_stack(max_pinned_bytes=0, max_pageable_bytes=64 * 1024)
-    if "capture_epochs" not in rt._get_fake_stats():
-        pytest.skip("Requires review/fix-rust Rust EntryGuard watermark pruning")
     src = torch.arange(32, dtype=torch.float32)
     wid = host._register(src)
     guard = host._create_guard(torch.device("cpu"))

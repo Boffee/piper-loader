@@ -31,7 +31,12 @@ from ._packing import (
     synchronize_if_live_cuda,
     validate_id_tensor,
 )
-from ._staging import MailboxHandle, compute_mailbox_max_entries, compute_mailbox_vram_bytes
+from ._staging import (
+    MailboxHandle,
+    compute_mailbox_max_entries,
+    compute_mailbox_vram_bytes,
+    is_current_stream_capturing,
+)
 from .host_store import GpuRuntime, resolve_default_ram_budgets, resolve_device
 
 _INT32_MAX = (1 << 31) - 1
@@ -346,8 +351,7 @@ class StateCache:
         stride_bytes = self._layout.entry_bytes
         batch_size = min(len(live_ids), self._compute_batch_entries())
         with torch.inference_mode(False):
-            # Zero-init CPU staging so Rust `&mut [u8]` never observes uninitialized bytes.
-            stage_cpu = torch.zeros((batch_size, stride_bytes), dtype=torch.uint8, device="cpu")
+            stage_cpu = torch.empty((batch_size, stride_bytes), dtype=torch.uint8, device="cpu")
             for start in range(0, len(live_ids), batch_size):
                 entry_ids = live_ids[start : start + batch_size]
                 self._state_map.read_batch_pointer(entry_ids, int(stage_cpu.data_ptr()), len(entry_ids) * stride_bytes)
@@ -455,6 +459,7 @@ class StateCache:
     def load(self, *, max_vram_bytes: int | None = None) -> Self:
         """Allocate VRAM (and `HostMailbox` if offloaded), restoring any preserved host entries."""
         self._require_open("load")
+        self._require_not_capturing("load")
         budget = None if max_vram_bytes is None else require_nonnegative_int(max_vram_bytes, "max_vram_bytes")
         num_resident: int | None = None
         if budget is not None and budget < self._full_vram_bytes:
@@ -503,6 +508,10 @@ class StateCache:
     def _require_open(self, operation: str) -> None:
         if self._closed:
             raise RuntimeError(f"StateCache is closed; cannot call {operation}().")
+
+    def _require_not_capturing(self, operation: str) -> None:
+        if is_current_stream_capturing(self.runtime, self.device):
+            raise RuntimeError(f"Cannot call StateCache.{operation}() during CUDA/HIP Graph capture.")
 
     def _require_loaded(self, operation: str) -> _LoadedState:
         self._require_open(operation)
@@ -749,6 +758,7 @@ class StateCache:
         with preserved host entries; empty inputs, duplicates, and absent IDs are no-ops.
         """
         self._require_open("delete")
+        self._require_not_capturing("delete")
         normalized = _normalize_delete_ids(ids, self._max_entries, self.device)
         if normalized is None:
             return
@@ -780,6 +790,7 @@ class StateCache:
     def reset(self) -> None:
         """Clear logical session state (drains GPU + worker, resets directory/mask, deletes host entries)."""
         self._require_open("reset")
+        self._require_not_capturing("reset")
         state = self._state
         if state is not None:
             self._drain_state(state)
@@ -807,6 +818,7 @@ class StateCache:
             if preserve:
                 self._require_open("unload")
             return
+        self._require_not_capturing("unload")
         state = self._state
         if state is None:
             if preserve:
@@ -825,6 +837,7 @@ class StateCache:
         """Free all VRAM, `HostMailbox`, and owned host chunks and mark closed (idempotent)."""
         if self._closed:
             return
+        self._require_not_capturing("close")
         self.unload(preserve=False)
         self._closed = True
 

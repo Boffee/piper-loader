@@ -840,3 +840,92 @@ fn host_state_map_read_batch_into_raw_accepts_uninit_and_validates_first() {
     assert!(matches!(err_len, Err(LoaderError::InvalidArgument(_))));
     assert!(sentinel.iter().all(|&b| b == 0xC3));
 }
+
+#[test]
+fn host_state_map_concurrent_put_delete_and_exchange_clear_epoch() {
+    use std::thread;
+
+    use crate::host_store::HostStateMap;
+    use crate::host_store::state_map::{
+        PendingStateExchange, StateBounceBuffer, StateExchangeScratch,
+    };
+
+    // 1. Concurrent `stage_exchange` + `clear()` + `commit_exchange` skips stale `bounce_evicts`.
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let rt: Arc<dyn GpuRuntime> = gpu;
+    let map = Arc::new(HostStateMap::new(Some(rt), 8, 64, Some(0), Some(4096)).unwrap());
+    let old_val = vec![0xAAu8; 64];
+    let new_val = vec![0xBBu8; 64];
+    map.put_bytes(1, &old_val, true).unwrap();
+
+    let mut bounce_fetch_buf = vec![0u8; 2 * 64];
+    let mut bounce_evict_buf = vec![0u8; 2 * 64];
+    let bounce_fetch = StateBounceBuffer {
+        host_pointer: bounce_fetch_buf.as_mut_ptr() as usize,
+        device_pointer: 0x1000,
+        stride_bytes: 64,
+        max_entries: 2,
+    };
+    let bounce_evict = StateBounceBuffer {
+        host_pointer: bounce_evict_buf.as_mut_ptr() as usize,
+        device_pointer: 0x2000,
+        stride_bytes: 64,
+        max_entries: 2,
+    };
+    let mut pending = PendingStateExchange::new();
+    let mut scratch = StateExchangeScratch::new();
+    let mut evict_dst = 0u64;
+    map.stage_exchange(
+        1,
+        &[],
+        &[1],
+        bounce_fetch,
+        Some(bounce_evict),
+        &mut pending,
+        &mut scratch,
+        |_, _| {},
+        |_, dst| evict_dst = dst,
+    )
+    .unwrap();
+    assert_eq!(evict_dst, 0x2000);
+    // Simulate GPU writing old_val into bounce slot 0.
+    bounce_evict_buf[..64].copy_from_slice(&old_val);
+
+    // Intervening `clear()` + fresh write to id=1 bumps `clear_epoch`.
+    map.clear();
+    map.put_bytes(1, &new_val, true).unwrap();
+
+    // Committing the pre-clear exchange must NOT overwrite post-clear id=1 with stale bounce bytes.
+    HostStateMap::commit_exchange(&mut pending, Some(bounce_evict)).unwrap();
+    let mut out = vec![0u8; 64];
+    assert!(map.read_bytes_into(1, &mut out).unwrap());
+    assert_eq!(out, new_val);
+
+    // 2. Concurrent `put_batch` + `delete` + `clear` stresses unified chunk-allocation retry loop.
+    let shared = Arc::new(HostStateMap::new(None, 32, 256, Some(0), Some(16 * 1024)).unwrap());
+    let iters = if cfg!(miri) { 8 } else { 200 };
+    let writer = Arc::clone(&shared);
+    let t1 = thread::spawn(move || {
+        let payload = vec![0x5Au8; 4 * 256];
+        for r in 0..iters {
+            let base = (r * 4) % 28;
+            let ids = [base, base + 1, base + 2, base + 3];
+            writer.put_batch(&ids, &payload, true).unwrap();
+        }
+    });
+    let deleter = Arc::clone(&shared);
+    let t2 = thread::spawn(move || {
+        for r in 0..iters {
+            let base = (r * 3) % 28;
+            deleter.delete(&[base, base + 1]);
+            if r % 16 == 15 {
+                deleter.clear();
+            }
+        }
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+    shared.clear();
+    assert_eq!(shared.num_entries(), 0);
+    assert_eq!(shared.pageable_ram_bytes(), 0);
+}

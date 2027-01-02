@@ -1438,7 +1438,11 @@ def test_dual_ring_slice_split_exception_order(monkeypatch: pytest.MonkeyPatch) 
     calls: list[str] = []
     submits = 0
     fake_mailbox = object.__new__(MailboxHandle)
-    fake_mailbox._rings = (SimpleNamespace(mailbox=object()), SimpleNamespace(mailbox=object()))  # type: ignore[assignment]
+    fake_mailbox.device = torch.device("cpu")
+    fake_mailbox._rings = (
+        SimpleNamespace(mailbox=object(), orphaned=False),
+        SimpleNamespace(mailbox=object(), orphaned=False),
+    )  # type: ignore[assignment]
     fake_mailbox._in_flight = deque()
     fake_mailbox.max_entries = 16
     object.__setattr__(fake_mailbox, "validate_status", lambda: None)
@@ -1468,6 +1472,8 @@ def test_dual_ring_slice_split_exception_order(monkeypatch: pytest.MonkeyPatch) 
 
     calls.clear()
     submits = 0
+    for ring in fake_mailbox._rings:
+        ring.orphaned = False
     try:
         raise ValueError("outer handled exception")
     except ValueError:
@@ -1972,7 +1978,7 @@ def _make_hybrid_capture_loader() -> tuple[GpuRuntime, HostStore, nn.Module, nn.
 def test_block_stream_capture_scope_isolation_does_not_wait_uncaptured_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#61 [P0].1: Hybrid capture prefix scope invalidates idle buffers and skips uncaptured ready_event wait."""
+    """Hybrid capture prefix scope invalidates idle buffers and skips uncaptured ready_event wait."""
     import piper_loader._block_stream as bs_mod
     from piper_loader._block_stream import _CaptureState
 
@@ -2019,7 +2025,7 @@ def test_block_stream_capture_scope_isolation_does_not_wait_uncaptured_event(
 def test_block_stream_fake_capture_epochs_and_single_capture_hit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#61 [P0].4: Back-to-back standalone use_block() captures miss in Capture 2; same capture stays a hit."""
+    """Back-to-back standalone use_block() captures miss in Capture 2; same capture stays a hit."""
     from piper_loader._block_stream import _CaptureState
 
     rt, host, ref, shell, loader = _make_hybrid_capture_loader()
@@ -2028,7 +2034,7 @@ def test_block_stream_fake_capture_epochs_and_single_capture_hit(
     x = torch.randn(2, 16)
     epoch_box = [0]
     orig_get_fake_stats = host.runtime._get_fake_stats
-    modes = (False, True) if "capture_epochs" in orig_get_fake_stats() else (False,)
+    modes = (False, True)
 
     try:
         for use_native in modes:
@@ -2102,7 +2108,7 @@ def _make_meta_and_concrete_loader() -> tuple[GpuRuntime, HostStore, nn.Module, 
 
 
 def test_block_stream_capture_guards_and_fast_copy_context(monkeypatch: pytest.MonkeyPatch) -> None:
-    """#61 [P0].3 & [P1].4: Capture guards reject step-boundary mutations; unadapted blocks skip copy context."""
+    """Capture guards reject step-boundary mutations; unadapted blocks skip copy context."""
     rt, _, shell, loader = _make_meta_and_concrete_loader()
     pool = loader._bound.blocks.stream_pool
     assert pool is not None
@@ -2144,7 +2150,7 @@ def test_block_stream_capture_guards_and_fast_copy_context(monkeypatch: pytest.M
 
 
 def test_block_stream_synthesized_meta_adapter_keep_alive(monkeypatch: pytest.MonkeyPatch) -> None:
-    """#61 [P0].2: Capture retains synthesized LoRA and quantized `values=` tensors for `is_meta` weights."""
+    """Capture retains synthesized LoRA and quantized `values=` tensors for `is_meta` weights."""
     from piper_kernels.weights import ConvRotInt8Tensor
 
     rt, _, shell, loader = _make_meta_and_concrete_loader()
@@ -2187,7 +2193,7 @@ def test_block_stream_synthesized_meta_adapter_keep_alive(monkeypatch: pytest.Mo
 def test_block_stream_open_mailbox_rollback_and_unloaded_ticket_drain(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#61 [P1].1 & [P1].3: Failed open_mailbox preserves active_plan; unloaded set_adapters drains tickets."""
+    """Failed open_mailbox preserves active_plan; unloaded set_adapters drains tickets."""
     _, _, shell, loader = _make_meta_and_concrete_loader()
     pool = loader._bound.blocks.stream_pool
     assert pool is not None
@@ -2240,7 +2246,7 @@ def test_block_stream_open_mailbox_rollback_and_unloaded_ticket_drain(
 
 
 def test_block_stream_capture_stage_error_joins_copy_stream(monkeypatch: pytest.MonkeyPatch) -> None:
-    """#61 [P1].2: Mid-capture `_stage_buffer` exception joins forked `copy_stream` onto `compute_stream`."""
+    """Mid-capture `_stage_buffer` exception joins forked `copy_stream` onto `compute_stream`."""
     import contextlib
 
     rt, _, shell, loader = _make_meta_and_concrete_loader()
@@ -2281,4 +2287,55 @@ def test_block_stream_capture_stage_error_joins_copy_stream(monkeypatch: pytest.
         assert recorded == [mock_copy] and waited == [mock_ready]
     finally:
         loader.close()
+
+
+def test_block_stream_resident_prefix_active_scope_and_meta_adapter_mailbox_sizing() -> None:
+    """`has_active_stream()` covers resident prefixes, and `open_mailbox()` sizes meta-only adapter entries."""
+    _, _, _, shell, loader = _make_hybrid_capture_loader()
+    pool = loader._bound.blocks.stream_pool
+    assert pool is not None
+    try:
+        # 1. During resident-prefix iteration inside stream_blocks(), has_active_stream() is True.
+        for blk in stream_blocks((shell.prefix[0], shell.tail[0]), loader):  # type: ignore[index]
+            assert pool.has_active_stream()
+            with pytest.raises(RuntimeError, match="while a streamed block is active"):
+                loader.unload()
+            if blk is shell.prefix[0]:  # type: ignore[index]
+                break  # triggers GeneratorExit; must exit stream scope cleanly
+        assert not pool.has_active_stream()
+    finally:
+        loader.close()
+
+    # 2. Offloaded meta block with a large adapter value sizes mailbox segments from adapter entry bytes.
+    _, host = _fake_host(max_pinned_bytes=4 << 20, max_pageable_bytes=0)
+
+    class _MetaAndTiny(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList(
+                [nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False), nn.Linear(256, 256, bias=False)]
+            )
+            self.requires_grad_(False)
+
+    with torch.device("meta"):
+        meta_shell = _MetaAndTiny().to(dtype=torch.float32)
+    with ModelLoader(
+        meta_shell,
+        {
+            "blocks.0.weight": torch.ones(4, 4, dtype=torch.float32),
+            "blocks.1.weight": torch.ones(4, 4, dtype=torch.float32),
+            "blocks.2.weight": None,
+        },
+        store=host,
+        device="cpu",
+        offload_blocks=(meta_shell.blocks,),
+        num_block_buffers=1,
+    ) as meta_loader:
+        meta_loader.load(max_vram_bytes=meta_loader.min_vram_bytes)
+        meta_pool = meta_loader._bound.blocks.stream_pool
+        assert meta_pool is not None and meta_pool.has_open_mailbox
+        assert meta_pool._mailbox_segment_bytes == 64  # base blocks are 4*4*4 = 64B each
+        big_val = torch.randn(256, 256, dtype=torch.float32)  # 262_144 bytes
+        meta_loader.set_adapters([Adapter(values={"blocks.2.weight": big_val})], [1.0])
+        assert meta_pool._mailbox_segment_bytes == big_val.nbytes
 

@@ -8,8 +8,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::HostStateMap;
 use super::chunk::{SlotLocation, StateChunk, StateMapInner};
+use super::{HostStateMap, WriteStep};
 use crate::error::{LoaderError, Result};
 
 /// Pure 1-slab coherent bounce buffer view passed by `MailboxStager` (avoids sibling cycles).
@@ -60,6 +60,7 @@ impl StateBounceBuffer {
 #[derive(Default)]
 pub(in crate::host_store) struct PendingStateExchange {
     state_map: Option<Arc<HostStateMap>>,
+    clear_epoch: u64,
     leased_chunks: Vec<(u32, u64)>,
     promoted_entries: Vec<(usize, SlotLocation, u64)>,
     direct_evicts: Vec<(usize, SlotLocation, u64)>,
@@ -77,6 +78,7 @@ impl PendingStateExchange {
 
     fn clear(&mut self) {
         self.state_map = None;
+        self.clear_epoch = 0;
         self.leased_chunks.clear();
         self.promoted_entries.clear();
         self.direct_evicts.clear();
@@ -295,10 +297,11 @@ impl HostStateMap {
         pending.clear();
         pending.state_map = Some(Arc::clone(self));
         let entry_bytes = self.entry_bytes;
-        {
+        let stage_result = {
             let mut inner = self.inner.lock();
+            pending.clear_epoch = inner.clear_epoch;
             scratch.reset(inner.chunks.len());
-            if !fetch_entries.is_empty() {
+            let fetch_res = if !fetch_entries.is_empty() {
                 stage_fetches_locked(
                     fetch_entries,
                     bounce_fetch,
@@ -307,19 +310,29 @@ impl HostStateMap {
                     pending,
                     scratch,
                     write_source,
-                )?;
-            }
-            if !evict_entries.is_empty() {
-                stage_evicts_locked(
-                    evict_entries,
-                    bounce_evict,
-                    entry_bytes,
-                    &mut inner,
-                    pending,
-                    scratch,
-                    write_destination,
-                )?;
-            }
+                )
+            } else {
+                Ok(())
+            };
+            fetch_res.and_then(|()| {
+                if !evict_entries.is_empty() {
+                    stage_evicts_locked(
+                        evict_entries,
+                        bounce_evict,
+                        entry_bytes,
+                        &mut inner,
+                        pending,
+                        scratch,
+                        write_destination,
+                    )
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        if let Err(error) = stage_result {
+            Self::abort_exchange(pending);
+            return Err(error);
         }
         if let Some(dst_ptr) = scratch.zero_fill {
             // SAFETY: Exclusive CPU ownership of `bounce_fetch` slot until `ack_sequence`.
@@ -361,84 +374,43 @@ impl HostStateMap {
         let Some(state_map) = pending.state_map.take() else {
             return Ok(());
         };
-        let (phase1, retired) = {
-            let mut inner = state_map.inner.lock();
-            for (idx, cid) in pending.leased_chunks.drain(..) {
-                if let Some(chunk) = inner.get_chunk_mut_matching(idx, cid) {
-                    chunk.release_lease();
+        let staged_epoch = pending.clear_epoch;
+        let mut applied_direct = false;
+        let result = state_map.run_with_chunk_allocation(false, false, false, |inner, _| {
+            if !applied_direct {
+                applied_direct = true;
+                for (idx, cid) in pending.leased_chunks.drain(..) {
+                    if let Some(chunk) = inner.get_chunk_mut_matching(idx, cid) {
+                        chunk.release_lease();
+                    }
+                }
+                for (entry_index, loc, cid) in pending.promoted_entries.drain(..) {
+                    inner.remove_entry_if_matching(entry_index, loc, cid);
+                }
+                for (entry_index, loc, cid) in pending.direct_evicts.drain(..) {
+                    inner.commit_slot_if_live(entry_index, loc, cid);
                 }
             }
-            for (entry_index, loc, cid) in pending.promoted_entries.drain(..) {
-                inner.remove_entry_if_matching(entry_index, loc, cid);
+            if pending.bounce_evicts.is_empty() || inner.clear_epoch != staged_epoch {
+                return Ok(WriteStep::Done(()));
             }
-            for (entry_index, loc, cid) in pending.direct_evicts.drain(..) {
-                inner.commit_slot_if_live(entry_index, loc, cid);
-            }
-            let step = if pending.bounce_evicts.is_empty() {
-                Ok(None)
-            } else if let Some(buffer) = bounce_evict {
-                state_map.try_commit_bounce_evicts_locked(
-                    &mut inner,
-                    buffer,
-                    &pending.bounce_evicts,
-                )
-            } else {
-                Err(LoaderError::State("missing bounce_evict buffer".into()))
+            let Some(buffer) = bounce_evict else {
+                return Err(LoaderError::State("missing bounce_evict buffer".into()));
             };
-            let retired = if matches!(step, Ok(Some(_))) {
-                Vec::new()
-            } else {
-                inner.take_empty_chunks(false)
-            };
-            (step, retired)
-        };
-        drop(retired);
-
-        let result = match phase1 {
-            Ok(None) => Ok(()),
-            Err(error) => Err(error),
-            Ok(Some((need, budget))) => {
-                let buffer = bounce_evict.expect("validated bounce_evict");
-                // Allocate new pageable chunks strictly outside `state_map.inner.lock()`.
-                let (fresh, _) = state_map.allocate_chunks_outside_lock(false, need, budget);
-                let (res, retired_after) = {
-                    let mut inner = state_map.inner.lock();
-                    let mut retired_after = state_map.install_chunks_locked(&mut inner, fresh);
-                    let res = match state_map.try_commit_bounce_evicts_locked(
-                        &mut inner,
-                        buffer,
-                        &pending.bounce_evicts,
-                    ) {
-                        Ok(None) => Ok(()),
-                        Err(error) => Err(error),
-                        Ok(Some((shortfall, _))) => Err(LoaderError::Capacity(format!(
-                            "StateCache host RAM capacity exhausted during eviction \
-                             (shortfall={shortfall} entries, pinned={}B/{}B, pageable={}B/{}B)",
-                            inner.pinned_allocated_bytes,
-                            state_map.max_pinned_bytes,
-                            inner.pageable_allocated_bytes,
-                            state_map.max_pageable_bytes
-                        ))),
-                    };
-                    retired_after.extend(inner.take_empty_chunks(false));
-                    (res, retired_after)
-                };
-                drop(retired_after);
-                res
-            }
-        };
+            state_map.try_commit_bounce_evicts_locked(inner, buffer, &pending.bounce_evicts)
+        });
         pending.clear();
         result
     }
 
-    /// Commit `evicts` if existing idle capacity suffices; otherwise return `Ok(Some((need,
-    /// remaining_pageable_budget)))` so the caller can allocate pageable chunks outside lock.
+    /// Commit `evicts` if existing idle capacity suffices; otherwise request pageable chunks
+    /// outside lock via [`WriteStep::NeedSlots`].
     fn try_commit_bounce_evicts_locked(
         &self,
         inner: &mut StateMapInner,
         buffer: StateBounceBuffer,
         evicts: &[(usize, usize)],
-    ) -> Result<Option<(usize, usize)>> {
+    ) -> Result<WriteStep<()>> {
         let mut sources = Vec::with_capacity(evicts.len());
         let (mut seen_new, mut unique_new) = (HashSet::new(), 0usize);
         for &(entry_index, bounce_idx) in evicts {
@@ -463,7 +435,12 @@ impl HostStateMap {
             let budget = self
                 .max_pageable_bytes
                 .saturating_sub(inner.pageable_allocated_bytes);
-            return Ok(Some((need, budget)));
+            return Ok(WriteStep::NeedSlots {
+                primary_need: need,
+                primary_budget: budget,
+                secondary_free: 0,
+                secondary_budget: 0,
+            });
         }
 
         for (entry_index, src) in sources {
@@ -479,6 +456,6 @@ impl HostStateMap {
                 unsafe { inner.write_new_slot(dst, entry_index, src, self.entry_bytes) };
             }
         }
-        Ok(None)
+        Ok(WriteStep::Done(()))
     }
 }

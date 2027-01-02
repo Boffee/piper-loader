@@ -31,6 +31,17 @@ use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::GpuRuntime;
 use crate::host_memory::{AlignedRegion, checked_align_span, resolve_default_ram_budgets};
 
+/// Outcome of one locked write attempt inside [`HostStateMap::run_with_chunk_allocation`].
+pub(super) enum WriteStep<T> {
+    Done(T),
+    NeedSlots {
+        primary_need: usize,
+        primary_budget: usize,
+        secondary_free: usize,
+        secondary_budget: usize,
+    },
+}
+
 /// 2 MiB target chunk matches Linux THP alignment while keeping compaction overhead small.
 const TARGET_STATE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
@@ -388,6 +399,81 @@ impl HostStateMap {
         Ok(())
     }
 
+    /// Retry loop unifying locked writes with unlocked chunk allocation across `put_batch` and
+    /// `commit_exchange` (immune to concurrent delete/put TOCTOU while never allocating under lock).
+    pub(self) fn run_with_chunk_allocation<T>(
+        &self,
+        primary_pinned: bool,
+        allow_secondary: bool,
+        trim_pinned: bool,
+        mut attempt: impl FnMut(&mut StateMapInner, bool) -> Result<WriteStep<T>>,
+    ) -> Result<T> {
+        let mut fresh = Vec::new();
+        let mut allow_spill = !allow_secondary;
+        loop {
+            let (step, retired) = {
+                let mut inner = self.inner.lock();
+                let mut retired =
+                    self.install_chunks_locked(&mut inner, std::mem::take(&mut fresh));
+                let step = attempt(&mut inner, allow_spill);
+                if !matches!(step, Ok(WriteStep::NeedSlots { .. })) {
+                    retired.extend(inner.take_empty_chunks(trim_pinned));
+                }
+                (step, retired)
+            };
+            drop(retired);
+            match step? {
+                WriteStep::Done(value) => return Ok(value),
+                WriteStep::NeedSlots {
+                    primary_need,
+                    primary_budget,
+                    secondary_free,
+                    secondary_budget,
+                } => {
+                    let mut remaining = primary_need;
+                    let (chunks, got_primary) = self.allocate_chunks_outside_lock(
+                        primary_pinned,
+                        remaining,
+                        primary_budget,
+                    );
+                    fresh.extend(chunks);
+                    remaining = remaining.saturating_sub(got_primary);
+                    if allow_secondary && remaining > secondary_free {
+                        let (chunks, got_secondary) = self.allocate_chunks_outside_lock(
+                            !primary_pinned,
+                            remaining - secondary_free,
+                            secondary_budget,
+                        );
+                        fresh.extend(chunks);
+                        remaining = remaining.saturating_sub(secondary_free + got_secondary);
+                    } else if allow_secondary {
+                        remaining = 0;
+                    }
+                    if remaining > 0 {
+                        drop(fresh);
+                        let (retired_empty, error) = {
+                            let mut inner = self.inner.lock();
+                            let retired_empty = inner.take_empty_chunks(trim_pinned);
+                            let error = LoaderError::Capacity(format!(
+                                "StateCache host RAM capacity exhausted (shortfall={remaining} entries of {}B, \
+                                 pinned={}B/{}B, pageable={}B/{}B)",
+                                self.entry_bytes,
+                                inner.pinned_allocated_bytes,
+                                self.max_pinned_bytes,
+                                inner.pageable_allocated_bytes,
+                                self.max_pageable_bytes,
+                            ));
+                            (retired_empty, error)
+                        };
+                        drop(retired_empty);
+                        return Err(error);
+                    }
+                    allow_spill = true;
+                }
+            }
+        }
+    }
+
     /// Insert or overwrite a batch of entries (step-boundary operation).
     /// When `pageable` is `true`, prefers pageable chunks first (falling back to pinned only if
     /// `max_pageable_bytes` cannot fit the batch). Returns logical IDs newly inserted.
@@ -397,74 +483,9 @@ impl HostStateMap {
             return Ok(Vec::new());
         }
         let primary_pinned = !pageable;
-
-        let (unique_new, primary_free, secondary_free, primary_budget, secondary_budget) = {
-            let inner = self.inner.lock();
-            let unique_new = if ids.len() == 1 {
-                usize::from(inner.locations[ids[0]].is_empty())
-            } else {
-                let mut seen = HashSet::with_capacity(ids.len());
-                ids.iter()
-                    .filter(|&&id| inner.locations[id].is_empty() && seen.insert(id))
-                    .count()
-            };
-            let pin_b = self
-                .max_pinned_bytes
-                .saturating_sub(inner.pinned_allocated_bytes);
-            let page_b = self
-                .max_pageable_bytes
-                .saturating_sub(inner.pageable_allocated_bytes);
-            if primary_pinned {
-                (
-                    unique_new,
-                    inner.count_idle_free(true),
-                    inner.count_idle_free(false),
-                    pin_b,
-                    page_b,
-                )
-            } else {
-                (
-                    unique_new,
-                    inner.count_idle_free(false),
-                    inner.count_idle_free(true),
-                    page_b,
-                    pin_b,
-                )
-            }
-        };
-
-        let mut allocated = Vec::new();
-        let mut need = unique_new.saturating_sub(primary_free);
-        if need > 0 {
-            let (chunks, got) =
-                self.allocate_chunks_outside_lock(primary_pinned, need, primary_budget);
-            allocated.extend(chunks);
-            need = need.saturating_sub(got);
-        }
-        if need > 0 {
-            need = need.saturating_sub(secondary_free);
-            if need > 0 {
-                let (chunks, got) =
-                    self.allocate_chunks_outside_lock(!primary_pinned, need, secondary_budget);
-                allocated.extend(chunks);
-                need = need.saturating_sub(got);
-            }
-        }
-        if need > 0 {
-            drop(allocated);
-            return Err(LoaderError::Capacity(format!(
-                "StateCache host RAM capacity exhausted for {} new entries of {}B \
-                 (max_pinned_bytes={}, max_pageable_bytes={})",
-                unique_new, self.entry_bytes, self.max_pinned_bytes, self.max_pageable_bytes
-            )));
-        }
-
-        let (result, retired) = {
-            let mut inner = self.inner.lock();
-            let mut retired = self.install_chunks_locked(&mut inner, allocated);
+        self.run_with_chunk_allocation(primary_pinned, true, true, |inner, allow_spill| {
             let mut seen_new = HashSet::new();
             let mut actual_new = 0usize;
-            let mut busy_error = None;
             for &entry_id in ids {
                 let loc = inner.locations[entry_id];
                 if loc.is_empty() {
@@ -475,44 +496,54 @@ impl HostStateMap {
                     .as_ref()
                     .is_some_and(StateChunk::is_idle)
                 {
-                    busy_error = Some(LoaderError::State(format!(
+                    return Err(LoaderError::State(format!(
                         "state entry {entry_id} chunk is busy and cannot be overwritten"
                     )));
-                    break;
                 }
             }
-            let total_idle_free = inner.count_idle_free(true) + inner.count_idle_free(false);
-            let res = if let Some(err) = busy_error {
-                Err(err)
-            } else if total_idle_free < actual_new {
-                Err(LoaderError::Capacity(format!(
-                    "StateCache host RAM capacity exhausted for {actual_new} new entries of {}B",
-                    self.entry_bytes
-                )))
+            let primary_free = inner.count_idle_free(primary_pinned);
+            let secondary_free = inner.count_idle_free(!primary_pinned);
+            let pin_budget = self
+                .max_pinned_bytes
+                .saturating_sub(inner.pinned_allocated_bytes);
+            let page_budget = self
+                .max_pageable_bytes
+                .saturating_sub(inner.pageable_allocated_bytes);
+            let (primary_budget, secondary_budget) = if primary_pinned {
+                (pin_budget, page_budget)
             } else {
-                let mut newly_inserted = Vec::with_capacity(actual_new);
-                for (index, &entry_id) in ids.iter().enumerate() {
-                    let src = data[index * self.entry_bytes..].as_ptr();
-                    let existing = inner.locations[entry_id];
-                    if !existing.is_empty() {
-                        // SAFETY: `src` points to `entry_bytes` of `data`, disjoint from chunks.
-                        unsafe { inner.overwrite_slot(existing, src, self.entry_bytes) };
-                    } else {
-                        let dst_idx = inner
-                            .find_idle_free_chunk(primary_pinned)
-                            .expect("verified idle free capacity");
-                        // SAFETY: `src` points to `entry_bytes` of `data`, disjoint from chunks.
-                        unsafe { inner.write_new_slot(dst_idx, entry_id, src, self.entry_bytes) };
-                        newly_inserted.push(entry_id);
-                    }
-                }
-                Ok(newly_inserted)
+                (page_budget, pin_budget)
             };
-            retired.extend(inner.take_empty_chunks(true));
-            (res, retired)
-        };
-        drop(retired);
-        result
+            let primary_need = actual_new.saturating_sub(primary_free);
+            let can_grow_primary =
+                !allow_spill && max_slots_in_budget(primary_budget, self.entry_bytes) > 0;
+            if primary_need > secondary_free || (primary_need > 0 && can_grow_primary) {
+                return Ok(WriteStep::NeedSlots {
+                    primary_need,
+                    primary_budget,
+                    secondary_free,
+                    secondary_budget,
+                });
+            }
+
+            let mut newly_inserted = Vec::with_capacity(actual_new);
+            for (index, &entry_id) in ids.iter().enumerate() {
+                let src = data[index * self.entry_bytes..].as_ptr();
+                let existing = inner.locations[entry_id];
+                if !existing.is_empty() {
+                    // SAFETY: `src` points to `entry_bytes` of `data`, disjoint from chunks.
+                    unsafe { inner.overwrite_slot(existing, src, self.entry_bytes) };
+                } else {
+                    let dst_idx = inner
+                        .find_idle_free_chunk(primary_pinned)
+                        .expect("verified idle free capacity");
+                    // SAFETY: `src` points to `entry_bytes` of `data`, disjoint from chunks.
+                    unsafe { inner.write_new_slot(dst_idx, entry_id, src, self.entry_bytes) };
+                    newly_inserted.push(entry_id);
+                }
+            }
+            Ok(WriteStep::Done(newly_inserted))
+        })
     }
 
     #[cfg(test)]
@@ -547,6 +578,16 @@ impl HostStateMap {
         if destination_bytes > isize::MAX as usize {
             return Err(LoaderError::InvalidArgument(
                 "destination_bytes exceeds isize::MAX".into(),
+            ));
+        }
+        if destination_bytes > 0
+            && (destination.is_null()
+                || (destination as usize)
+                    .checked_add(destination_bytes)
+                    .is_none())
+        {
+            return Err(LoaderError::InvalidArgument(
+                "destination pointer must be non-null and non-wrapping".into(),
             ));
         }
         self.validate_batch(ids, destination_bytes, "state destination length")?;
@@ -610,6 +651,7 @@ impl HostStateMap {
     pub fn clear(&self) {
         let retired = {
             let mut inner = self.inner.lock();
+            inner.clear_epoch = inner.clear_epoch.wrapping_add(1);
             if inner.live_entries > 0 {
                 inner.locations.fill(SlotLocation::EMPTY);
                 inner.live_entries = 0;

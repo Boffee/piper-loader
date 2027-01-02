@@ -306,6 +306,7 @@ def test_public_api_signatures_are_self_contained() -> None:
         "Tensor",
         "TracebackType",
         "True",
+        "WeightMetadataSpec",
     }
     private_type_leaks: list[str] = []
     unexported_type_refs: list[str] = []
@@ -1459,7 +1460,7 @@ _FORBIDDEN_DUNDERS = frozenset({"__del__", "__setattr__", "__delattr__", "__geta
 _FORBIDDEN_DYNAMIC_ATTR_CALLS = frozenset({"setattr", "delattr"})
 _ALLOWED_MODULE_CALLS = frozenset({"frozenset", "tuple", "MappingProxyType"})
 _MUTABLE_LITERAL_NODES = (ast.Dict, ast.List, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)
-_FORBIDDEN_NOQA_CODES = frozenset({"TID251", "ANN401", "B009", "PLW0602", "PLW0603"})
+_FORBIDDEN_NOQA_CODES = frozenset({"TID251", "ANN401", "B009", "B010", "E722", "PLW0602", "PLW0603"})
 
 _TYPE_IGNORE_RE = re.compile(r"\b(?:type|pyright)\s*:\s*ignore\b", re.IGNORECASE)
 _FILE_NOQA_RE = re.compile(r"\b(?:ruff|flake8)\s*:\s*noqa\b", re.IGNORECASE)
@@ -1644,6 +1645,8 @@ def test_src_piper_structural_guardrails() -> None:
         ("from typing import Any  # noqa: TID\n", "architectural lint rules"),
         ("def f(x: object) -> None:  # noqa: ANN401\n    pass\n", "architectural lint rules"),
         ("x = getattr(object, 'a')  # noqa: B009\n", "architectural lint rules"),
+        ("setattr(object, 'a', 1)  # noqa: B010\n", "architectural lint rules"),
+        ("try:\n    pass\nexcept:  # noqa: E722\n    pass\n", "architectural lint rules"),
         ("def f() -> None:\n    global G  # noqa: PLW0602\n", "architectural lint rules"),
         ("def f() -> None:\n    global G  # noqa: PLW0603\n", "architectural lint rules"),
         ("try:\n    pass\nexcept Exception:  # noqa: BLE001\n    pass\n", "architectural lint rules"),

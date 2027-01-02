@@ -422,3 +422,16 @@ fn fake_gpu_capture_epochs_increments_on_false_to_true_transitions_only() {
     fake.set_capturing(true);
     assert_eq!(fake.stats().capture_epochs, 2);
 }
+
+#[test]
+fn mapped_host_buffer_rejects_and_frees_misaligned_allocation() {
+    let fake = Arc::new(FakeGpuRuntime::new());
+    let runtime: Arc<dyn GpuRuntime> = fake.clone();
+    fake.set_mapped_host_fault(MappedHostFault::Misaligned);
+    let Err(err) = MappedHostBuffer::allocate(runtime, 4096) else {
+        panic!("misaligned mapped host buffer must fail");
+    };
+    assert!(matches!(err, LoaderError::Gpu(_)));
+    assert_eq!(fake.stats().live_mapped_allocations, 0);
+    assert_eq!(fake.stats().mapped_allocations, fake.stats().mapped_frees);
+}

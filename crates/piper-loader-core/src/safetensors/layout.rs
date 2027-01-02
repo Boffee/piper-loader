@@ -65,6 +65,7 @@ impl SliceLayout {
             &[(offset, _)] => Self::Contiguous { offset },
             &[(first_offset, run), (second_offset, _), ..] => {
                 if let Some(stride) = second_offset.checked_sub(first_offset)
+                    && stride >= run as u64
                     && merged.iter().enumerate().all(|(index, &(offset, size))| {
                         size == run
                             && (index as u64)
@@ -114,6 +115,9 @@ pub(super) fn to_usize(value: u64) -> Result<usize> {
 }
 
 pub(super) fn compute_product_u64(dims: &[usize]) -> Result<u64> {
+    if dims.contains(&0) {
+        return Ok(0);
+    }
     dims.iter().try_fold(1u64, |accumulator, &dim| {
         multiply_u64(accumulator, dim as u64)
     })

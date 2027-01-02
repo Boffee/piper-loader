@@ -306,7 +306,9 @@ class BlockStreamPool:
         return self._mailbox is not None and self._mailbox.is_open
 
     def has_active_stream(self) -> bool:
-        return any(buf.in_use for bufs in self._buffers_by_layout.values() for buf in bufs)
+        return self._stream_scope_depth > 0 or any(
+            buf.in_use for bufs in self._buffers_by_layout.values() for buf in bufs
+        )
 
     def _build_block_plans(self, plan: AdapterPlan) -> Mapping[int, _BlockPlan]:
         return MappingProxyType({block.block_id: _build_block_plan(block, plan) for block in self._overflow})
@@ -354,8 +356,16 @@ class BlockStreamPool:
             return
         if self.has_open_mailbox:
             return
+        target_plans = self._build_block_plans(target_plan)
+        adapter_entry_ids = dict.fromkeys(
+            eid for block_plan in target_plans.values() for eid in block_plan.adapter_entry_ids
+        )
         max_buf = max(
-            (compute_block_buffer_bytes(b.weights) for b in self._overflow), default=_BLOCK_MAILBOX_SEGMENT_BYTES
+            (
+                *(compute_block_buffer_bytes(b.weights) for b in self._overflow),
+                *(self.store._raw.get_entry_bytes(eid) for eid in adapter_entry_ids),
+            ),
+            default=_BLOCK_MAILBOX_SEGMENT_BYTES,
         )
         seg_bytes = align_up(min(_BLOCK_MAILBOX_SEGMENT_BYTES, max(64, max_buf)), 64)
         self._mailbox_segment_bytes = seg_bytes
@@ -365,7 +375,6 @@ class BlockStreamPool:
             enable_evict=False, guard=self._guard,
         )
         try:
-            target_plans = self._build_block_plans(target_plan)
             block_stages, adapter_stages = self._register_mailbox_stages(mailbox, target_plans, seg_bytes)
             if self.device.type == "cuda" and mailbox.stager is not None:
                 with enter_device_context(self.device):
@@ -767,8 +776,8 @@ class BlockStreamPool:
         exception_active = False
         try:
             yield
-        except BaseException:
-            exception_active = True
+        except BaseException as exc:
+            exception_active = not isinstance(exc, GeneratorExit)
             raise
         finally:
             self._release_buffer(buffer, suppress_errors=exception_active)

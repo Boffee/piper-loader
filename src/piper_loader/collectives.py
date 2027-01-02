@@ -30,6 +30,7 @@ from ._packing import require_int, run_best_effort
 from ._staging import (
     enter_device_context,
     get_current_stream_handle,
+    is_current_stream_capturing,
     pack_u64_to_i64,
 )
 from .host_store import GpuRuntime
@@ -287,6 +288,8 @@ class CollectiveGroup:
             capability.requires_host_stream_flush for capability in self._capabilities
         )
         self._runtime = GpuRuntime.create_auto() if runtime is None else runtime
+        if any(is_current_stream_capturing(self._runtime, device) for device in self._devices):
+            raise RuntimeError("Cannot construct CollectiveGroup during CUDA/HIP Graph capture.")
 
         resolved_transport = _resolve_transport(
             transport, self._capabilities, self._runtime, self._device_ids
@@ -300,6 +303,7 @@ class CollectiveGroup:
         )
 
         host_buffers: tuple[_core.MappedHostBuffer, ...] = ()
+        guard: _core.DeviceSynchronizeGuard | None = None
         try:
             with torch.inference_mode(False):
                 if resolved_transport == "p2p_push":
@@ -344,15 +348,16 @@ class CollectiveGroup:
                 states = tuple(states_list)
                 mailboxes = tuple(mailboxes_list)
 
-            # Ensure initial zeroing and pointer tables are globally visible to any non-default stream.
-            self._synchronize_all_devices()
-            if warmup:
-                self._warmup_mailboxes(mailboxes, "all", (torch.bfloat16,), include_unaligned=False)
+            # Anchor RAII sync-or-leak ownership BEFORE synchronizing or launching warmup kernels.
             guard = _core.DeviceSynchronizeGuard(
                 self._runtime._raw,
                 list(self._device_ids),
                 [*host_buffers, *vram_data, *vram_flags, *states, *mailboxes],
             )
+            # Ensure initial zeroing and pointer tables are globally visible to any non-default stream.
+            self._synchronize_all_devices()
+            if warmup:
+                self._warmup_mailboxes(mailboxes, "all", (torch.bfloat16,), include_unaligned=False)
             self._open = _OpenGroup(
                 mailboxes=mailboxes,
                 states=states,
@@ -362,7 +367,7 @@ class CollectiveGroup:
                 guard=guard,
             )
         except BaseException:
-            if host_buffers:
+            if guard is None and host_buffers:
                 with suppress(BaseException):
                     _close_host_buffers(host_buffers)
             raise

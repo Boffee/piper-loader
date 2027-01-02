@@ -1778,7 +1778,7 @@ def test_table_helpers_reject_meta_weight_with_concrete_ids(tmp_path: Path) -> N
 def test_table_loader_meta_vram_bytes_and_unload_sync_failure_retention(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#61 [P2].3 & [P0].3: Quantized TableLoader meta VRAM reporting and unload sync-failure retention."""
+    """Quantized TableLoader meta VRAM reporting and unload sync-failure retention."""
     torch.manual_seed(699)
     ref = _PleModel(n_layers=2, dim=64, vocab=32, dtype=torch.bfloat16)
     ckpt_q, _ = _save_ple_model(

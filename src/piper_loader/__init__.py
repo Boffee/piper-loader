@@ -7,12 +7,17 @@ from .adapters import (
     resolve_path_strength,
 )
 from .checkpoint import (
+    PIPER_QUANT_FORMAT_VERSION,
+    PIPER_QUANT_METADATA_KEY,
     CheckpointValue,
     FileTensor,
     QuantizedWeightSpec,
     SafetensorsIndex,
     WeightSource,
     cat_checkpoint_values,
+    decode_checkpoint_quantization,
+    encode_checkpoint_quantization,
+    fold_quantized_checkpoint,
     open_checkpoint,
     stack_checkpoint_values,
     unfold_quantized_checkpoint,
@@ -41,6 +46,8 @@ from .model_loader import (
 from .state_cache import StateBuffer, StateCache
 
 __all__ = [
+    "PIPER_QUANT_FORMAT_VERSION",
+    "PIPER_QUANT_METADATA_KEY",
     "Adapter",
     "AdapterStrength",
     "BlockStats",
@@ -62,6 +69,9 @@ __all__ = [
     "WeightMapping",
     "WeightSource",
     "cat_checkpoint_values",
+    "decode_checkpoint_quantization",
+    "encode_checkpoint_quantization",
+    "fold_quantized_checkpoint",
     "lookup_rows",
     "open_checkpoint",
     "prefetch_rows",

@@ -730,17 +730,20 @@ def test_file_tensor_identity_symlink_dedup_and_unbind_stack_roundtrip(tmp_path:
     real_path = tmp_path / "real.safetensors"
     save_file({"w": src}, real_path)
     link_path = tmp_path / "alias.safetensors"
-    link_path.symlink_to(real_path)
-
     ft_real = SafetensorsIndex.open(real_path)["w"]
-    ft_link = SafetensorsIndex.open(link_path)["w"]
-    assert ft_real._get_identity_key() == ft_link._get_identity_key()
-    assert hash(ft_real._get_identity_key()) == hash(ft_link._get_identity_key())
-
     host = HostStore(
         GpuRuntime.create_fake(), max_pinned_bytes=1 << 20, max_pageable_bytes=0
     )
-    assert host._register_cached_file(ft_real) == host._register_cached_file(ft_link)
+    try:
+        link_path.symlink_to(real_path)
+    except OSError:
+        # Unprivileged Windows environments cannot create symlinks; still verify unbind/stack below.
+        pass
+    else:
+        ft_link = SafetensorsIndex.open(link_path)["w"]
+        assert ft_real._get_identity_key() == ft_link._get_identity_key()
+        assert hash(ft_real._get_identity_key()) == hash(ft_link._get_identity_key())
+        assert host._register_cached_file(ft_real) == host._register_cached_file(ft_link)
 
     # Rust-backed unbind + stack roundtrip across dim=0 and negative dim=-1.
     u0 = ft_real.unbind(0)
@@ -880,9 +883,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
 
 
 def test_strided2d_single_run_subslice_and_cat_full_count_1(tmp_path: Path) -> None:
-    """#59 [P2].7: 1-run StridedSlotSpan on Strided2D and multi-segment cat where full_count == 1."""
-    if "capture_epochs" not in GpuRuntime.create_fake()._get_fake_stats():
-        pytest.skip("Requires review/fix-rust Rust Strided2D algebra fixes")
+    """1-run StridedSlotSpan on Strided2D and multi-segment cat where full_count == 1."""
     ckpt = tmp_path / "strided_single_run.safetensors"
     w1 = torch.arange(8 * 16, dtype=torch.int16).reshape(8, 16)
     w2 = (torch.arange(4 * 16, dtype=torch.int16) + 1000).reshape(4, 16)

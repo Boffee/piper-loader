@@ -324,15 +324,15 @@ class TableLoader:
             self.unload()
         for spec in self._specs:
             self._restore_spec_meta(spec)
-        state = _LoadedTables(
-            shared_device_by_table=self._initialize_shared_device(),
-            mailbox=None,
-            batch_tags={},
+        shared_device = self._initialize_shared_device()
+        mailbox, batch_tags = self._open_mailbox()
+        self._state = _LoadedTables(
+            shared_device_by_table=shared_device,
+            mailbox=mailbox,
+            batch_tags=batch_tags,
             num_operations_cache={},
             stream_tracker=EagerStreamTracker(self.device),
         )
-        self._state = state
-        state.mailbox, state.batch_tags = self._open_mailbox()
 
     def unload(self) -> None:
         state = self._state
@@ -521,8 +521,8 @@ class TableLoader:
         exception_active = False
         try:
             yield session
-        except BaseException:
-            exception_active = True
+        except BaseException as exc:
+            exception_active = not isinstance(exc, GeneratorExit)
             raise
         finally:
             session.close(exception_active=exception_active)

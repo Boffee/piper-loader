@@ -55,14 +55,18 @@ impl PinnedHostRegion {
             && let Ok((non_null, device_id)) =
                 allocate_zeroed_mapped_host(runtime.as_ref(), allocated_bytes, page)
         {
-            return Ok(Self::build(
-                runtime,
-                non_null.as_ptr(),
-                allocated_bytes,
-                device_id,
-                PinnedStorage::AllocatedMapped,
-                true,
-            ));
+            let mut region = Self {
+                pointer: non_null.as_ptr(),
+                size_bytes: allocated_bytes,
+                uva_device_base: None,
+                backing: Some(PinnedBacking {
+                    runtime,
+                    device_id,
+                    storage: PinnedStorage::AllocatedMapped,
+                }),
+            };
+            region.probe_uva_pointer();
+            return Ok(region);
         }
         let mut aligned_region = AlignedRegion::allocate(allocated_bytes)?;
         let pointer = aligned_region.as_mut_pointer();
@@ -70,47 +74,44 @@ impl PinnedHostRegion {
         // SAFETY: `aligned_region` owns a live page-aligned allocation of `region_bytes` bytes;
         // `PinnedHostRegion` unregisters it before dropping.
         let is_mapped = unsafe { runtime.register_host(pointer, region_bytes)? };
-        let device_id = runtime.get_device().ok();
-        Ok(Self::build(
-            runtime,
+        // Wrap immediately before probing metadata so any unwind still runs `unregister_host`.
+        let mut region = Self {
             pointer,
-            region_bytes,
-            device_id,
-            PinnedStorage::RegisteredRegion(aligned_region),
-            is_mapped,
-        ))
-    }
-
-    fn build(
-        runtime: Arc<dyn GpuRuntime>,
-        pointer: *mut u8,
-        size_bytes: usize,
-        device_id: Option<i32>,
-        storage: PinnedStorage,
-        is_mapped: bool,
-    ) -> Self {
-        let uva_device_base = if is_mapped {
-            let probe_device = device_id.unwrap_or(0);
-            // SAFETY: `pointer` is a live non-null mapped allocation owned by `self` on `runtime`.
-            match unsafe { runtime.get_mapped_device_pointer(pointer, probe_device) } {
-                Ok(device_pointer) if device_pointer != 0 && device_pointer == pointer as usize => {
-                    Some(device_pointer as u64)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        Self {
-            pointer,
-            size_bytes,
-            uva_device_base,
+            size_bytes: region_bytes,
+            uva_device_base: None,
             backing: Some(PinnedBacking {
                 runtime,
-                device_id,
-                storage,
+                device_id: None,
+                storage: PinnedStorage::RegisteredRegion(aligned_region),
             }),
+        };
+        if let Some(backing) = region.backing.as_mut() {
+            backing.device_id = backing.runtime.get_device().ok();
         }
+        if is_mapped {
+            region.probe_uva_pointer();
+        }
+        Ok(region)
+    }
+
+    fn probe_uva_pointer(&mut self) {
+        let Some(backing) = self.backing.as_ref() else {
+            return;
+        };
+        let probe_device = backing.device_id.unwrap_or(0);
+        // SAFETY: `self.pointer` is a live non-null mapped allocation owned by `self`.
+        self.uva_device_base = match unsafe {
+            backing
+                .runtime
+                .get_mapped_device_pointer(self.pointer, probe_device)
+        } {
+            Ok(device_pointer)
+                if device_pointer != 0 && device_pointer == self.pointer as usize =>
+            {
+                Some(device_pointer as u64)
+            }
+            _ => None,
+        };
     }
 
     /// Return the verified portable UVA GPU device base address if this region is mapped

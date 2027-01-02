@@ -123,6 +123,8 @@ ban-relative-imports = "parents"
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "typing.Any".msg = "Narrow types explicitly; typing.Any is banned in src/piper_loader/."
 "typing.cast".msg = "Narrow types explicitly; typing.cast is banned in src/piper_loader/."
+"typing_extensions.Any".msg = "Narrow types explicitly; typing_extensions.Any is banned in src/piper_loader/."
+"typing_extensions.cast".msg = "Narrow types explicitly; typing_extensions.cast is banned in src/piper_loader/."
 "weakref".msg = "Use Rust RAII guards in src/guards.rs for unclosed teardown."
 "atexit".msg = "Use Rust RAII guards in src/guards.rs for unclosed teardown."
 "contextvars".msg = "Pass explicit handles/state instead of context-local globals."

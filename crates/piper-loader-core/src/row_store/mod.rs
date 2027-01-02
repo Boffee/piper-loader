@@ -291,6 +291,16 @@ impl RowStore {
                 "destination_bytes exceeds isize::MAX".into(),
             ));
         }
+        if destination_bytes > 0
+            && (destination.is_null()
+                || (destination as usize)
+                    .checked_add(destination_bytes)
+                    .is_none())
+        {
+            return Err(LoaderError::InvalidArgument(
+                "destination pointer must be non-null and non-wrapping".into(),
+            ));
+        }
         let guard = self.engine.read();
         let engine = guard
             .as_ref()

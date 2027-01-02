@@ -14,7 +14,7 @@ from torch import nn
 
 from . import _core
 from ._packing import ParameterTarget, align_up, compute_packed_field_offsets
-from ._quantized import build_quantized_metadata_key, resolve_active_type
+from ._quantized import build_quantized_metadata_key
 from ._staging import MailboxHandle, enter_device_context, get_current_stream_handle
 from .checkpoint import FileTensor, QuantizedWeightSpec, _read_limited_cpu_field
 from .host_store import copy_tensor_bytes
@@ -158,7 +158,7 @@ def _inspect_quantized_table(
     dict[str, torch.Tensor],
     dict[str, object],
 ]:
-    active_type = resolve_active_type(spec)
+    active_type = spec.resolved_active_type
     if active_type is not spec.weight_type:
         raise ValueError(
             f"QuantizedWeightSpec specifies active_type={active_type.__name__} != "
@@ -490,7 +490,6 @@ def stream_rows_cpu_fallback(
         buffer = allocate_table_buffer(
             device, target, num_rows, shared_device=shared_device_by_table[target.table_id]
         )
-        buffer.backing.zero_()
         offsets = (
             compute_packed_field_offsets(target.field_row_bytes, num_rows)[0]
             if target.quantized is not None

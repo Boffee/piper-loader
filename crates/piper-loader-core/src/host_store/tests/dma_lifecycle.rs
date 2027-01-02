@@ -674,3 +674,62 @@ fn unregister_entry_wakes_via_condvar_when_active_reader_drops() {
     reader.join().unwrap();
     assert_eq!(store.stats().num_pinned_entries, 0);
 }
+
+#[cfg_attr(
+    miri,
+    ignore = "intentionally leaks backing cache memory on sync failure"
+)]
+#[test]
+fn unregister_entry_returns_err_instead_of_deadlocking_after_leaked_read_lease() {
+    let gpu = Arc::new(FakeGpuRuntime::new());
+    let store = HostStore::new(
+        gpu.clone(),
+        HostStoreConfig {
+            max_pinned_bytes: 8192,
+            max_pageable_bytes: 0,
+            chunk_bytes: 8192,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let w1 = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x11u8; 4096])))
+        .unwrap();
+    let w2 = store
+        .register_entry(EntryBacking::Memory(Arc::new(vec![0x22u8; 4096])))
+        .unwrap();
+    let mut dst1 = vec![0u8; 4096];
+    let mut dst2 = vec![0u8; 4096];
+    transfer_into(&store, w1, &mut dst1, StreamHandle(1), None).unwrap();
+    transfer_into(&store, w2, &mut dst2, StreamHandle(1), None).unwrap();
+
+    // Fail H2D on the 2nd item AND fail fallback synchronize_stream -> PinnedBatchGuard leaks leases.
+    gpu.set_fail_h2d_on_call(2);
+    gpu.set_fail_stream_synchronize(true);
+    let sync_failed = std::sync::atomic::AtomicBool::new(false);
+    let ptrs = [dst1.as_mut_ptr() as usize, dst2.as_mut_ptr() as usize];
+    // SAFETY: `ptrs` target live writable 4096B buffers.
+    let err = unsafe {
+        store.transfer_batch_to_gpu_checked(
+            &[w1, w2],
+            &ptrs,
+            StreamHandle(1),
+            None,
+            Some(&sync_failed),
+            false,
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(err, LoaderError::Gpu(_)));
+    assert!(sync_failed.load(std::sync::atomic::Ordering::Acquire));
+
+    // Subsequent unregister must wake/return Err(State) instead of deadlocking forever,
+    // while keeping leaked spans anchored (never freed by clear_idle).
+    let unreg_err = store.unregister_entry(w1).unwrap_err();
+    assert!(
+        matches!(unreg_err, LoaderError::State(_)),
+        "expected State error for leaked lease, got {unreg_err:?}"
+    );
+    store.clear_idle().unwrap();
+    assert_eq!(store.stats().num_pinned_entries, 2);
+}

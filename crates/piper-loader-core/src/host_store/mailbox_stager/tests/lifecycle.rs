@@ -1342,3 +1342,81 @@ fn mailbox_bounce_evict_prechecks_capacity_atomically_before_mutating() {
     assert_eq!(state_map.total_in_flight_writes(), 0);
     stager.close().unwrap();
 }
+
+#[test]
+fn mailbox_bounce_evict_clear_during_inflight_exchange_does_not_resurrect_stale_entries() {
+    use super::super::wire::{
+        MAILBOX_OFFSET_ACK_SEQUENCE, MAILBOX_OFFSET_DONE_SEQUENCE, MAILBOX_OFFSET_FREE_GENERATION,
+        MAILBOX_OFFSET_NUM_EVICT, MAILBOX_OFFSET_NUM_FETCH, MAILBOX_OFFSET_NUM_SLABS,
+        MAILBOX_OFFSET_REQUEST_SEQUENCE, MAILBOX_OFFSET_STATUS, MAILBOX_OFFSET_TAG,
+    };
+
+    const ENTRY_BYTES: usize = 4096;
+    let rt = Arc::new(FakeGpuRuntime::new());
+    // Zero pinned budget forces all evicts through bounce_evict -> pageable chunks.
+    let state_map = Arc::new(
+        HostStateMap::new(Some(rt.clone()), 4, ENTRY_BYTES, Some(0), Some(16384)).unwrap(),
+    );
+    let stager = MailboxStager::new(
+        rt,
+        None,
+        Some(0),
+        MailboxConfig {
+            num_slots: 2,
+            max_entries: 16,
+            max_slabs: 1,
+            max_slab_bytes: vec![ENTRY_BYTES],
+            max_bounce_entries: 4,
+            enable_evict: true,
+        },
+    )
+    .unwrap();
+    let tag = stager
+        .register_target(MailboxTargetSpec::ExclusiveState {
+            state_map: Arc::clone(&state_map),
+        })
+        .unwrap();
+
+    let slot = stager.shared.get_slot_view(0);
+    // SAFETY: Exclusive GPU-side ownership of slot 0 until `request_sequence` Release.
+    unsafe {
+        *((slot.base + MAILBOX_OFFSET_NUM_FETCH) as *mut i32) = 0;
+        *((slot.base + MAILBOX_OFFSET_NUM_EVICT) as *mut i32) = 1;
+        *((slot.base + MAILBOX_OFFSET_NUM_SLABS) as *mut i32) = 1;
+        *((slot.base + MAILBOX_OFFSET_TAG) as *mut i32) = tag;
+        *((slot.base + slot.offset_evict_entries) as *mut i32) = 0;
+    }
+    slot.get_atomic_i64(MAILBOX_OFFSET_REQUEST_SEQUENCE)
+        .store(1, Ordering::Release);
+    while slot
+        .get_atomic_i64(MAILBOX_OFFSET_ACK_SEQUENCE)
+        .load(Ordering::Acquire)
+        != 1
+    {
+        thread::yield_now();
+    }
+    assert_eq!(
+        slot.get_atomic_i32(MAILBOX_OFFSET_STATUS)
+            .load(Ordering::Relaxed),
+        0
+    );
+
+    // Concurrent clear() before done_sequence must prevent bounce_evicts from resurrecting entry 0.
+    state_map.clear();
+    let fresh = vec![0xCCu8; ENTRY_BYTES];
+    state_map.put_bytes(2, &fresh, true).unwrap();
+
+    slot.get_atomic_i64(MAILBOX_OFFSET_DONE_SEQUENCE)
+        .store(1, Ordering::Release);
+    while slot
+        .get_atomic_i64(MAILBOX_OFFSET_FREE_GENERATION)
+        .load(Ordering::Acquire)
+        < 1
+    {
+        thread::yield_now();
+    }
+
+    stager.validate_status().unwrap();
+    assert_eq!(state_map.live_ids(), vec![2]);
+    stager.close().unwrap();
+}

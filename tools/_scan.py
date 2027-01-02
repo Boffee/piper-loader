@@ -196,13 +196,66 @@ def skip_group(tokens: Sequence[str], i: int) -> int:
     return len(tokens)
 
 
-def find_token(tokens: Sequence[str], i: int, stops: frozenset[str], *, angles: bool = True) -> int:
+def _try_skip_type_angles(tokens: Sequence[str], i: int) -> int | None:
+    """Return index past a balanced ``<...>`` type-argument list, or ``None`` if not a generic list."""
+    j, n = i + 1, len(tokens)
+    while j < n:
+        tok = tokens[j]
+        if tok == ">":
+            return j + 1
+        if tok in {";", "{", "}", ")", "]", ":"}:
+            return None
+        if tok in RUST_BRACKETS:
+            j = skip_group(tokens, j)
+        elif tok == "<":
+            nested = _try_skip_type_angles(tokens, j)
+            if nested is None:
+                return None
+            j = nested
+        else:
+            j += 1
+    return None
+
+
+def _cfg_predicate_requires_test(pred: Sequence[str]) -> bool:
+    """Return True iff a ``cfg(...)`` predicate unconditionally requires ``test``."""
+    if list(pred) == ["test"]:
+        return True
+    if len(pred) >= 4 and pred[0] == "all" and pred[1] == "(" and pred[-1] == ")":
+        inner = pred[2:-1]
+        pos = 0
+        while pos < len(inner):
+            end = find_token(inner, pos, frozenset({","}), angles=False)
+            if _cfg_predicate_requires_test(inner[pos:end]):
+                return True
+            pos = end + 1
+    return False
+
+
+def _is_cfg_test_attr(inner: Sequence[str]) -> bool:
+    return (
+        len(inner) >= 4
+        and inner[0] == "cfg"
+        and inner[1] == "("
+        and inner[-1] == ")"
+        and _cfg_predicate_requires_test(inner[2:-1])
+    )
+
+
+def find_token(
+    tokens: Sequence[str], i: int, stops: frozenset[str], *, angles: bool = True, try_type_angles: bool = False
+) -> int:
     """Advance past balanced groups until a token in ``stops`` (or end of ``tokens``)."""
     while i < len(tokens):
         tok = tokens[i]
         if tok in stops:
             return i
-        i = skip_group(tokens, i) if (tok in RUST_BRACKETS or (angles and tok == "<")) else i + 1
+        if tok in RUST_BRACKETS or (angles and tok == "<"):
+            i = skip_group(tokens, i)
+        elif try_type_angles and tok == "<" and (after := _try_skip_type_angles(tokens, i)) is not None:
+            i = after
+        else:
+            i += 1
     return len(tokens)
 
 
@@ -212,7 +265,7 @@ def skip_rust_attrs(tokens: Sequence[str], i: int, pending_attrs: set[str] | Non
     while i < len(tokens) and tokens[i] == "#[":
         end = skip_group(tokens, i)
         inner = tokens[i + 1 : end - 1]
-        if list(inner) == ["cfg", "(", "test", ")"]:
+        if _is_cfg_test_attr(inner):
             is_cfg_test = True
         elif pending_attrs is not None:
             head_end = find_token(inner, 0, frozenset({"(", "="}), angles=False)
@@ -248,12 +301,12 @@ def skip_cfg_test_item(tokens: Sequence[str], i: int) -> int:
         return n
     kw = tokens[q]
     if kw in _RUST_SEMI_KEYWORDS or (kw == "const" and (q + 1 >= n or tokens[q + 1] not in RUST_CONST_FN_NEXT)):
-        stops, angles = frozenset({";"}), False
+        stops, angles, try_type_angles = frozenset({";"}), False, False
     elif kw in _RUST_ITEM_KEYWORDS:
-        stops, angles = frozenset({"{", ";"}), True
+        stops, angles, try_type_angles = frozenset({"{", ";"}), True, False
     else:
-        stops, angles = frozenset({"{", ";", ","}), False
-    stop = find_token(tokens, q, stops | RUST_CLOSERS, angles=angles)
+        stops, angles, try_type_angles = frozenset({"{", ";", ","}), False, True
+    stop = find_token(tokens, q, stops | RUST_CLOSERS, angles=angles, try_type_angles=try_type_angles)
     if stop >= n or tokens[stop] in RUST_CLOSERS:
         return stop
     if tokens[stop] == "{":

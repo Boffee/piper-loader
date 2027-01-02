@@ -150,16 +150,17 @@ impl Prefetcher {
             });
         }
 
-        self.shared.sync_pending(&state);
         if state.worker.is_none() && !state.owners.is_empty() {
             let shared = Arc::clone(&self.shared);
-            if let Ok(joined) = thread::Builder::new()
+            match thread::Builder::new()
                 .name("piper-prefetch".into())
                 .spawn(move || run_worker_loop(shared))
             {
-                state.worker = Some(joined);
+                Ok(joined) => state.worker = Some(joined),
+                Err(_) => state.owners.clear(),
             }
         }
+        self.shared.sync_pending(&state);
         if !state.owners.is_empty() {
             self.shared.task_ready.notify_one();
         }

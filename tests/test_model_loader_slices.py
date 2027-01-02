@@ -2106,10 +2106,83 @@ def _patch_fake_hip_env(monkeypatch: pytest.MonkeyPatch) -> list[torch.device]:
     return stream_creates
 
 
+class _Uint8Experts(nn.Module):
+    """Uint8 buffer-backed expert module that avoids `aten.view.dtype` under CPU-only `FakeTensorMode`."""
+
+    def __init__(self, num_experts: int = 8, hidden: int = 32, inter: int = 32) -> None:
+        super().__init__()
+        self.register_buffer("gate_up", torch.randint(0, 255, (num_experts, 2 * inter, hidden), dtype=torch.uint8))
+        self.register_buffer("down", torch.randint(0, 255, (num_experts, hidden, inter), dtype=torch.uint8))
+
+
+def _patch_mock_cuda_wave_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[str], list[str], object, object, list[object]]:
+    """Patch CUDA stream/event hooks to trace `WaveStreams` ordering without a live GPU."""
+    import contextlib
+    from collections.abc import Iterator
+    from types import SimpleNamespace
+
+    from piper_loader import _slice_runtime
+
+    trace: list[str] = []
+    active_stream = ["compute"]
+
+    class _MockEvent:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def record(self, stream: object) -> None:
+            trace.append(f"record:{self.name}@{getattr(stream, 'name', '?')}")
+
+        def synchronize(self) -> None:
+            pass
+
+    class _MockStream:
+        def __init__(self, name: str, handle: int) -> None:
+            self.name = name
+            self.cuda_stream = handle
+
+        def wait_event(self, event: _MockEvent) -> None:
+            trace.append(f"wait:{self.name}<-{event.name}")
+
+        def synchronize(self) -> None:
+            pass
+
+    compute_stream = _MockStream("compute", 10)
+    other_stream = _MockStream("other", 20)
+    copy_stream = _MockStream("copy", 30)
+    cur_stream_box: list[object] = [compute_stream]
+    mock_wave_streams = SimpleNamespace(
+        copy_stream=copy_stream,
+        plan_ready=_MockEvent("plan_ready"),
+        wave_ready=(_MockEvent("wave_ready0"), _MockEvent("wave_ready1")),
+        wave_done=(_MockEvent("wave_done0"), _MockEvent("wave_done1")),
+        copy_join=_MockEvent("copy_join"),
+    )
+
+    @contextlib.contextmanager
+    def _track_stream(stream_obj: object) -> Iterator[None]:
+        prev = active_stream[0]
+        active_stream[0] = getattr(stream_obj, "name", "?")
+        try:
+            yield
+        finally:
+            active_stream[0] = prev
+
+    monkeypatch.setattr(GpuRuntime, "backend", property(lambda _self: "cuda"))
+    monkeypatch.setattr(_slice_runtime.WaveStreams, "create", classmethod(lambda cls, _dev: mock_wave_streams))
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "Event", lambda **_kw: _MockEvent("d2h"))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev=None: cur_stream_box[0])
+    monkeypatch.setattr(torch.cuda, "stream", _track_stream)
+    return trace, active_stream, compute_stream, other_stream, cur_stream_box
+
+
 def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ROCm/HIP (`device.type=='cuda'`, `backend=='hip'`) must never allocate `WaveStreams` / `copy_stream`."""
+    """ROCm/HIP (`device.type=='cuda'`, `backend=='hip'`) never allocates `WaveStreams`; CUDA does."""
     import contextlib
     from types import SimpleNamespace
 
@@ -2117,15 +2190,14 @@ def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
 
     from piper_loader import _slice_runtime
 
-    ref = _MoeExperts(8, 32, 32, dtype=torch.float32)
     ckpt = tmp_path / "hip_single_stream.safetensors"
-    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    save_file({k: v.detach().clone() for k, v in _Uint8Experts().state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
     _, host = make_fake_host()
     stream_creates = _patch_fake_hip_env(monkeypatch)
 
     with torch.device("meta"):
-        shell = _MoeExperts(8, 32, 32, dtype=torch.float32)
+        shell = _Uint8Experts()
     with ModelLoader(
         shell, idx, store=host, device="cuda:0", offload_slices=(shell,), max_active_slices=4
     ) as loader:
@@ -2133,10 +2205,8 @@ def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
             loader.load(max_vram_bytes=loader.min_vram_bytes)
         sl = loader._bound.slice_loaders[0]
         assert sl._state is not None and sl._state.offload is not None
-        assert stream_creates == [], f"ROCm/HIP allocated WaveStreams: {stream_creates}"
-        assert sl._state.offload.streams is None
+        assert stream_creates == [] and sl._state.offload.streams is None
 
-        # Verify 2-ring single-stream wave lookahead (Waves 0..2) uses zero copy streams and drains on break.
         runtime = sl._state.offload
         events: list[str] = []
 
@@ -2145,9 +2215,9 @@ def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
         ) -> None:
             events.append(f"stage:{start}..{end}@dst={dst}:async={is_async}")
             if is_async:
-                ring_idx = len(runtime.mailbox._in_flight)
+                ring = runtime.mailbox._rings[len(runtime.mailbox._in_flight)]
                 runtime.mailbox._in_flight.append(
-                    (runtime.mailbox._rings[ring_idx], lambda _s=start, _e=end: events.append(f"complete:{_s}..{_e}"))
+                    (ring, lambda _s=start, _e=end: events.append(f"complete:{_s}..{_e}"))
                 )
 
         with monkeypatch.context() as mp:
@@ -2159,8 +2229,11 @@ def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
                 lambda *a, **k: SimpleNamespace(num_ops=runtime.num_operations_gpu),
             )
             mp.setattr(_slice_runtime, "cache_build_wave_map_", lambda *a, **k: None)
-            ring = SimpleNamespace(stager=None)
-            mp.setattr(runtime.mailbox, "_rings", (ring, SimpleNamespace(stager=None)))
+            mp.setattr(
+                runtime.mailbox,
+                "_rings",
+                (SimpleNamespace(stager=None, orphaned=False), SimpleNamespace(stager=None, orphaned=False)),
+            )
             compute_stream = torch.cuda.current_stream()
 
             def _assert_compute_stream(stream_obj: object) -> contextlib.AbstractContextManager[None]:
@@ -2198,6 +2271,102 @@ def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
                 "stage:0..2@dst=0:async=True", "complete:0..2",
                 "stage:2..4@dst=2:async=True", "complete:2..4",
             ]
+
+        # Negative control: NVIDIA CUDA (`backend == "cuda"`) DOES allocate WaveStreams.
+        loader.unload()
+        monkeypatch.setattr(GpuRuntime, "backend", property(lambda _self: "cuda"))
+        with FakeTensorMode():
+            loader.load(max_vram_bytes=loader.min_vram_bytes)
+        assert stream_creates == [torch.device("cuda:0")]
+        assert sl._state is not None and sl._state.offload is not None and sl._state.offload.streams is not None
+
+
+def test_slice_runtime_wave0_error_drains_on_copy_stream_and_rejects_stream_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NVIDIA `WaveStreams` drains `_start_wave0` errors on `copy_stream` and rejects stream switches."""
+    from types import SimpleNamespace
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from piper_loader import _slice_runtime
+
+    ckpt = tmp_path / "cuda_wave_err.safetensors"
+    save_file({k: v.detach().clone() for k, v in _Uint8Experts().state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    _, host = make_fake_host()
+    trace, active_stream, compute_stream, other_stream, cur_stream_box = _patch_mock_cuda_wave_env(monkeypatch)
+
+    with torch.device("meta"):
+        shell = _Uint8Experts()
+    with ModelLoader(
+        shell, idx, store=host, device="cuda:0", offload_slices=(shell,), max_active_slices=4
+    ) as loader:
+        with FakeTensorMode():
+            loader.load(max_vram_bytes=loader.min_vram_bytes)
+        sl = loader._bound.slice_loaders[0]
+        assert sl._state is not None and sl._state.offload is not None
+        runtime = sl._state.offload
+        span = loader._bound.slices_by_module_id[id(shell)].span
+        wave_ids = torch.empty((6,), dtype=torch.int32, device="meta")
+
+        def _fake_stage(
+            _self: object, _plan: object, start: int, end: int, dst: int, *, is_async: bool = False
+        ) -> None:
+            if is_async:
+                ring = runtime.mailbox._rings[len(runtime.mailbox._in_flight)]
+                runtime.mailbox._in_flight.append(
+                    (ring, lambda _s=start, _e=end: trace.append(f"complete:{_s}..{_e}@{active_stream[0]}"))
+                )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(type(runtime), "stage_slices", _fake_stage)
+            mp.setattr(type(runtime), "_record_control_d2h", lambda *a, **k: None)
+            mp.setattr(type(runtime), "_resolve_num_waves", lambda _self, w, *, capturing: w.max_waves)
+            mp.setattr(
+                _slice_runtime,
+                "cache_plan_waves_",
+                lambda *a, **k: SimpleNamespace(num_ops=runtime.num_operations_gpu),
+            )
+            mp.setattr(_slice_runtime, "cache_build_wave_map_", lambda *a, **k: None)
+            mp.setattr(
+                runtime.mailbox,
+                "_rings",
+                (SimpleNamespace(stager=None, orphaned=False), SimpleNamespace(stager=None, orphaned=False)),
+            )
+
+            # 1. Error in `_start_wave0` after pushing pending async work drains on `copy_stream` before `copy_join`.
+            with monkeypatch.context() as mp_err:
+                mp_err.setattr(
+                    type(runtime),
+                    "_finish_wave_into",
+                    lambda *a, **k: (_ for _ in ()).throw(RuntimeError("wave0 boom")),
+                )
+                with pytest.raises(RuntimeError, match="wave0 boom"):
+                    list(
+                        runtime.stream_passes(
+                            span, sl.get_views(span), wave_ids,
+                            max_active=4, promote=True, decay=0.99, capturing=False,
+                            compute_stream=compute_stream,  # type: ignore[arg-type]
+                        )
+                    )
+            assert not runtime.mailbox.has_pending and "complete:0..2@copy" in trace
+            assert trace.index("complete:0..2@copy") < trace.index("record:copy_join@copy")
+            assert trace.index("record:copy_join@copy") < trace.index("wait:compute<-copy_join")
+
+            # 2. Switching current CUDA stream between Pass 0 and Wave 0 fails closed and joins `copy_stream`.
+            trace.clear()
+            gen = runtime.stream_passes(
+                span, sl.get_views(span), wave_ids,
+                max_active=4, promote=True, decay=0.99, capturing=False,
+                compute_stream=compute_stream,  # type: ignore[arg-type]
+            )
+            assert next(gen)[3] is False
+            cur_stream_box[0] = other_stream
+            with pytest.raises(RuntimeError, match="same CUDA/HIP stream"):
+                next(gen)
+            assert not runtime.mailbox.has_pending
+            assert "record:copy_join@copy" in trace and "wait:compute<-copy_join" in trace
 
 
 
@@ -2424,7 +2593,7 @@ def test_gpu_prefetch_slices_odd_scratch_wave0_copy_stream(tmp_path: Path) -> No
 def test_slice_loader_view_cache_small_slice_mailbox_scaling_and_unload_retention(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#61 [P1].5, #60 [P1].3, #61 [P0].3: O(1) view cache, >256 mailbox scaling, and safe unload retention."""
+    """O(1) view cache, >256 mailbox scaling, and safe unload retention."""
     import piper_loader._slices as slices_mod
 
     _, host = make_fake_host(max_pinned_bytes=8 << 20, max_pageable_bytes=0)
@@ -2469,7 +2638,7 @@ def test_slice_loader_view_cache_small_slice_mailbox_scaling_and_unload_retentio
         sl.unload()
         assert sl._state is None
 
-    # 3. #60 [P1].3: Small-slice models with max_active > 256 scale MailboxHandle.max_entries above 256!
+    # 3. Small-slice models with max_active > 256 scale MailboxHandle.max_entries above 256.
     with torch.device("meta"):
         big_moe = nn.Module()
         big_moe.register_parameter("w", nn.Parameter(torch.empty((2048, 32, 16), dtype=torch.float32)))

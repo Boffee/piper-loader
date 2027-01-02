@@ -589,8 +589,8 @@ class SliceLoader:
                 capturing = is_current_stream_capturing(self.store.runtime, self.device)
                 entering_stream = runtime.stream_tracker.enter(capturing=capturing)
             yield views, runtime, capturing, entering_stream
-        except BaseException:
-            exception_active = True
+        except BaseException as exc:
+            exception_active = not isinstance(exc, GeneratorExit)
             raise
         finally:
             try:

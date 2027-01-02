@@ -11,7 +11,7 @@ use piper_loader_core::{
 use pyo3::prelude::*;
 
 use crate::gpu::PyGpuRuntime;
-use crate::host_store::{PyHostStateMap, PyHostStore};
+use crate::host_store::{PyEntryGuard, PyHostStateMap, PyHostStore};
 use crate::row_store::PyRowStore;
 use crate::{
     drop_python_objects_if_attached, run_detached_if_attached, to_python_error,
@@ -100,7 +100,16 @@ impl PyMailboxStager {
             }
         };
         if transitioned_to_leaked {
-            // Tier-1 leak-over-UAF: GPU sync failed, so leak stager + retained GPU tensors once.
+            // Tier-1 leak-over-UAF: GPU sync failed, so poison any retained EntryGuard (clearing
+            // owned_ids so subsequent adapter/model teardown cannot unregister leaked entries)
+            // and leak the stager + retained GPU tensors once.
+            Python::try_attach(|py| {
+                for object in &objects {
+                    if let Ok(entry_guard) = object.bind(py).cast::<PyEntryGuard>() {
+                        entry_guard.get().leak_guard();
+                    }
+                }
+            });
             std::mem::forget(Arc::clone(&self.inner));
             std::mem::forget(objects);
         } else {

@@ -30,6 +30,8 @@ def _validate_frozen_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
 def _validate_destination_tensor(
     destination: torch.Tensor, expected_device: str, operation: str
 ) -> None:
+    if not isinstance(destination, torch.Tensor):
+        raise TypeError(f"{operation} destination must be a torch.Tensor; got {type(destination).__name__}.")
     if destination.device.type != expected_device:
         raise ValueError(
             f"{operation} destination must live on {expected_device}; got {destination.device}."
@@ -38,6 +40,10 @@ def _validate_destination_tensor(
         raise ValueError(f"{operation} destination must not require gradients.")
     if not destination.is_contiguous():
         raise ValueError(f"{operation} destination must be contiguous.")
+    nbytes = int(destination.nbytes)
+    storage_end = destination.storage_offset() * destination.element_size() + nbytes
+    if nbytes > 0 and storage_end > destination.untyped_storage().nbytes():
+        raise ValueError(f"{operation} destination exceeds backing storage size.")
 
 
 def copy_tensor_bytes(tensor: torch.Tensor) -> bytes:
@@ -228,8 +234,7 @@ class HostStore:
                 f"and dtype {dtype} ({expected}B)."
             )
         with torch.inference_mode(False):
-            # Zero-init so Rust `&mut [u8]` never observes uninitialized host memory.
-            output = torch.zeros(shape, dtype=dtype, device="cpu")
+            output = torch.empty(shape, dtype=dtype, device="cpu")
         if expected > 0:
             self._read_cpu_region((entry_id,), output, (0,))
         return output

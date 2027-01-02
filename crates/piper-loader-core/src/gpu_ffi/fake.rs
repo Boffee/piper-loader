@@ -552,7 +552,7 @@ impl GpuRuntime for FakeGpuRuntime {
                 MappedHostFault::ReturnNull => return Ok(std::ptr::null_mut()),
                 MappedHostFault::Misaligned => (
                     fault,
-                    size_bytes.checked_add(128).ok_or_else(|| {
+                    size_bytes.checked_add(64).ok_or_else(|| {
                         LoaderError::InvalidArgument("misaligned size overflow".into())
                     })?,
                 ),
@@ -588,9 +588,10 @@ impl GpuRuntime for FakeGpuRuntime {
                 unsafe { std::ptr::write_bytes(pointer, 0xCC, alloc_size) };
             }
             MappedHostFault::Misaligned => {
-                // SAFETY: `alloc_size == size_bytes + 128`, so `pointer.add(128)` is in-bounds and
-                // non-page-aligned; tracked in `misaligned_pointers` so `free_mapped_host` restores `pointer`.
-                let offset_pointer = unsafe { pointer.add(128) };
+                // SAFETY: `alloc_size == size_bytes + 64`, so `pointer.add(64)` is in-bounds and
+                // violates both 128B mapped alignment and OS page alignment; tracked so
+                // `free_mapped_host` restores `pointer`.
+                let offset_pointer = unsafe { pointer.add(64) };
                 state
                     .allocations
                     .misaligned_pointers
@@ -617,8 +618,8 @@ impl GpuRuntime for FakeGpuRuntime {
                     .misaligned_pointers
                     .remove(&(pointer as usize))
                 {
-                    // SAFETY: `pointer` was recorded as `base.add(128)` in `allocate_mapped_host` above.
-                    (unsafe { pointer.sub(128) }, size_bytes + 128)
+                    // SAFETY: `pointer` was recorded as `base.add(64)` in `allocate_mapped_host` above.
+                    (unsafe { pointer.sub(64) }, size_bytes + 64)
                 } else {
                     (pointer, size_bytes)
                 }

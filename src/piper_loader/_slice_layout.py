@@ -18,7 +18,7 @@ from ._packing import (
     build_strided_view,
     require_nonnegative_int,
 )
-from ._quantized import build_quantized_metadata_key, resolve_active_type
+from ._quantized import build_quantized_metadata_key
 from .checkpoint import (
     CheckpointValue,
     FileTensor,
@@ -94,7 +94,7 @@ def _normalize_quantized(value: object, label: str) -> QuantizedWeightSpec:
         raise TypeError(
             f"{label} expected QuantizedWeightSpec or QuantizedWeight; got {type(value).__name__}."
         )
-    active_type = resolve_active_type(value)
+    active_type = value.resolved_active_type
     if active_type is not value.weight_type:
         raise ValueError(
             f"{label} specifies active_type={active_type.__name__} != "

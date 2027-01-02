@@ -43,7 +43,7 @@ pub(crate) struct FileRead<'a> {
     pub(crate) require_full: bool,
 }
 
-/// 32-entry MRU open-file pool (`entries[0]` is most-recently used; zero `PathBuf` clones on hit).
+/// 32-entry LRU open-file pool (stored MRU-first; zero `PathBuf` clones on hit).
 struct HandlePool {
     entries: Vec<Arc<OpenedShardFile>>,
 }
@@ -87,7 +87,7 @@ impl HandlePool {
 /// High-throughput positional file reader supporting Linux `O_DIRECT` + `io_uring` and
 /// Windows `FILE_FLAG_NO_BUFFERING` with automatic `IoPool` / buffered fallback.
 ///
-/// Retains at most 32 open handles in an MRU pool and verifies file identity
+/// Retains at most 32 open handles in an LRU pool (stored MRU-first) and verifies file identity
 /// on open so mutated/truncated checkpoints never feed corrupt bytes to DMA.
 pub(crate) struct DirectFileReader {
     direct_io: bool,
@@ -284,7 +284,7 @@ impl DirectFileReader {
 
         let mut operation_start = 0usize;
         // Open/verify shards in bounded <= MAX_CACHED_HANDLES waves so 40+ shard
-        // checkpoints neither thrash the handle MRU nor exceed OS FD limits.
+        // checkpoints neither thrash the handle LRU nor exceed OS FD limits.
         for batch_start in (0..unique_files.len()).step_by(MAX_CACHED_HANDLES) {
             let batch_end = (batch_start + MAX_CACHED_HANDLES).min(unique_files.len());
             let mut operation_end = operation_start;
@@ -425,6 +425,16 @@ impl FileTensor {
         if destination_bytes > isize::MAX as usize {
             return Err(LoaderError::InvalidArgument(
                 "destination_bytes exceeds isize::MAX".into(),
+            ));
+        }
+        if destination_bytes > 0
+            && (destination.is_null()
+                || (destination as usize)
+                    .checked_add(destination_bytes)
+                    .is_none())
+        {
+            return Err(LoaderError::InvalidArgument(
+                "destination pointer must be non-null and non-wrapping".into(),
             ));
         }
         let (nbytes, reads) = self.build_file_reads(max_bytes)?;

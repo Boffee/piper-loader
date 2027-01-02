@@ -54,6 +54,9 @@ impl FileTensor {
     /// Logical element count across all dimensions.
     #[must_use]
     pub fn numel(&self) -> usize {
+        if self.shape.contains(&0) {
+            return 0;
+        }
         self.shape.iter().copied().product()
     }
 

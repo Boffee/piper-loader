@@ -96,6 +96,7 @@ struct PreparedWave<'a> {
 
 /// RAII guard tying pinned `EntryReadLease` lifetimes to `StreamSynchronizeGuard` (leak-over-UAF).
 struct PinnedBatchGuard<'a> {
+    cache: &'a parking_lot::Mutex<RamCache>,
     leases: Vec<EntryReadLease<'a>>,
     synchronize: StreamSynchronizeGuard<'a>,
 }
@@ -103,7 +104,7 @@ struct PinnedBatchGuard<'a> {
 impl Drop for PinnedBatchGuard<'_> {
     fn drop(&mut self) {
         if !self.synchronize.synchronize_if_armed() {
-            std::mem::forget(std::mem::take(&mut self.leases));
+            EntryReadLease::leak_all(self.cache, &mut self.leases);
         }
     }
 }
@@ -204,39 +205,42 @@ impl HostStore {
         destination_gpu_pointers: &[usize],
         pinned_only: bool,
     ) -> Result<Option<(PinnedBatch<'_>, Vec<GpuTarget>)>> {
-        let mut validated = Vec::with_capacity(entry_ids.len());
-        let mut all_pinned = true;
-        let mut guard = self.cache.lock();
-        for (&id, &destination_gpu_pointer) in entry_ids.iter().zip(destination_gpu_pointers) {
-            let size_bytes = guard.get_entry_bytes(id)?;
-            if size_bytes == 0 {
-                continue;
-            }
-            validate_gpu_range(destination_gpu_pointer, size_bytes)?;
-            let is_pinned = guard.is_pinned_cached(id);
-            all_pinned &= is_pinned;
-            validated.push((
-                GpuTarget {
-                    id,
-                    destination_gpu_pointer,
-                    size_bytes,
-                },
-                is_pinned,
-            ));
-        }
-        if pinned_only && !all_pinned {
-            return Ok(None);
-        }
+        // Declared outside `cache.lock()` so panic unwinds release the mutex before dropping leases.
         let mut pinned = PinnedBatch::default();
         let mut unpinned = Vec::new();
-        for (target, is_pinned) in validated {
-            if is_pinned {
-                let ptr = guard
-                    .lookup_pinned_hit(target.id, target.size_bytes)
-                    .expect("checked pinned under same lock");
-                pinned.push(&self.cache, &mut guard, target, ptr);
-            } else {
-                unpinned.push(target);
+        {
+            let mut validated = Vec::with_capacity(entry_ids.len());
+            let mut all_pinned = true;
+            let mut guard = self.cache.lock();
+            for (&id, &destination_gpu_pointer) in entry_ids.iter().zip(destination_gpu_pointers) {
+                let size_bytes = guard.get_entry_bytes(id)?;
+                if size_bytes == 0 {
+                    continue;
+                }
+                validate_gpu_range(destination_gpu_pointer, size_bytes)?;
+                let is_pinned = guard.is_pinned_cached(id);
+                all_pinned &= is_pinned;
+                validated.push((
+                    GpuTarget {
+                        id,
+                        destination_gpu_pointer,
+                        size_bytes,
+                    },
+                    is_pinned,
+                ));
+            }
+            if pinned_only && !all_pinned {
+                return Ok(None);
+            }
+            for (target, is_pinned) in validated {
+                if is_pinned {
+                    let ptr = guard
+                        .lookup_pinned_hit(target.id, target.size_bytes)
+                        .expect("checked pinned under same lock");
+                    pinned.push(&self.cache, &mut guard, target, ptr);
+                } else {
+                    unpinned.push(target);
+                }
             }
         }
         Ok(Some((pinned, unpinned)))
@@ -517,9 +521,12 @@ impl HostStore {
             host_leases.push(lease);
             host_copies.push(target.host_copy(HostCopySource::Direct(ptr)));
         }
-        if !prepared.reserved_cold.is_empty() {
+        let reserved_cold = prepared.reserved_cold;
+        if !reserved_cold.is_empty() {
+            // Iterator lives outside `cache.lock()` so unwinds release the mutex before dropping spans.
+            let mut iter = reserved_cold.into_iter();
             let mut guard = self.cache.lock();
-            for (span_guard, targets) in prepared.reserved_cold {
+            for (span_guard, targets) in &mut iter {
                 match guard.commit_unpublished_for_transfer(&self.cache, span_guard.take()) {
                     CommittedTransfer::Pinned { source_host, lease } => {
                         let mut first = Some(lease);
@@ -578,8 +585,9 @@ impl HostStore {
                 copy_h2d_host_copies_and_synchronize(
                     owners,
                     |o| &o.3[..staged_bytes],
-                    |(leases, unpublished, arcs, buf)| {
-                        std::mem::forget((leases, unpublished, arcs, std::mem::take(buf)));
+                    |(mut leases, unpublished, arcs, buf)| {
+                        EntryReadLease::leak_all(&self.cache, &mut leases);
+                        std::mem::forget((unpublished, arcs, std::mem::take(buf)));
                     },
                     &host_copies,
                     context,
@@ -682,6 +690,7 @@ impl HostStore {
         let _device_guard =
             DeviceGuard::enter(self.runtime.as_ref(), context.ticket_ring.device_id())?;
         let mut batch_guard = PinnedBatchGuard {
+            cache: &self.cache,
             leases: batch.leases,
             synchronize: context.synchronize_guard(),
         };
