@@ -4,6 +4,47 @@ All notable changes to Piper Loader are documented here.
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-02
+
+### Changed
+
+- **Require `piper-kernels>=0.15.0,<0.16`:**
+  - Updated the `piper-kernels` dependency pin from `>=0.14.2,<0.15` to
+    `>=0.15.0,<0.16` and refreshed `uv.lock` for compatibility with
+    `piper-kernels` v0.15.0.
+- **Simplify Loader State Machines, Rust Core, and Python Staging Engines
+  (#151, #152, #153):**
+  - Consolidated `RamCache` onto unified priority buckets (`0..=8`), flat
+    bin-packing, O(1) rolling prefetch tracking, single-path unpublished-span
+    admission, and direct scatter reads into unpublished spans on worker misses;
+    eliminated double-copying on `FileTensor.read_cpu()` and non-64B row table
+    staging.
+  - Simplified `HostStateMap` pageable storage to `HashMap<usize, Arc<[u8]>>`
+    (making `StateChunk` pinned-only with single-lock `commit_exchange`),
+    simplified `TicketRing` / `PyEntryGuard` pending-ticket tracking, replaced
+    21 hand-written CUDA/HIP symbol loads with `define_gpu_symbols!`, and
+    replaced `MailboxStager` spin-polling with unified state/layout helpers.
+  - Unified Python engine lifecycle scopes (`with_finish_scope`, `run_unload`),
+    stream/capture/destination guards, CPU-fake `MailboxHandle` simulation,
+    `TableLoader` sessions, `WaveStreams` copy-wave launch, and `BlockStreamPool`
+    pre-indexed adapter/transcode plans while keeping the public Python API
+    unchanged.
+
+### Fixed
+
+- **FFI Safety, DMA Lifecycles, ROCm/HIP Streaming, and Graph Capture Guards
+  (#151, #152, #153):**
+  - Centralized raw-pointer bounds/alignment validation (`validate_host_range`)
+    and pairwise disjointness/uninit handling across Rust FFI entrypoints, and
+    hardened leak-over-UAF teardown across `CachedSpan`, `StateChunk`,
+    `MailboxStager`, and `PyEntryGuard` so failed syncs or active leases never
+    deadlock or free in-flight buffers.
+  - Fixed ROCm/HIP `WaveStreams` stream handling and sticky `hipErrorNotReady`
+    queries, guarded `ModelLoader`, `StateCache`, and `CollectiveGroup`
+    mutations against active CUDA/HIP Graph capture, prevented `GeneratorExit`
+    error masking across stream scopes, and eliminated captured segmented-fetch
+    control-tensor and tag leaks.
+
 ## [0.3.0] - 2027-01-01
 
 ### Added

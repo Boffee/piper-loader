@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "piper-loader"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "parking_lot",
  "piper-loader-core",
@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "piper-loader-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "io-uring",
  "libc",
