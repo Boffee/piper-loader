@@ -11,7 +11,7 @@ use pyo3::types::PyDict;
 
 use crate::to_python_error;
 
-#[pyclass(name = "GpuRuntime")]
+#[pyclass(name = "GpuRuntime", frozen)]
 #[derive(Clone)]
 pub(crate) struct PyGpuRuntime {
     pub(crate) inner: Arc<dyn GpuRuntime>,
@@ -148,11 +148,14 @@ impl PyGpuRuntime {
         dict.set_item("events_created", stats.events_created)?;
         dict.set_item("events_destroyed", stats.events_destroyed)?;
         dict.set_item("events_recorded", stats.events_recorded)?;
+        dict.set_item("event_queries", stats.event_queries)?;
         dict.set_item("stream_waits", stats.stream_waits)?;
         dict.set_item("event_synchronizations", stats.event_synchronizations)?;
         dict.set_item("stream_synchronizations", stats.stream_synchronizations)?;
         dict.set_item("stream_queries", stats.stream_queries)?;
         dict.set_item("device_synchronizations", stats.device_synchronizations)?;
+        dict.set_item("host_register_calls", stats.host_register_calls)?;
+        dict.set_item("host_unregister_calls", stats.host_unregister_calls)?;
         dict.set_item("registered_regions", stats.registered_regions)?;
         dict.set_item("mapped_allocations", stats.mapped_allocations)?;
         dict.set_item("mapped_frees", stats.mapped_frees)?;
@@ -162,7 +165,7 @@ impl PyGpuRuntime {
     }
 }
 
-#[pyclass(name = "MappedHostBuffer")]
+#[pyclass(name = "MappedHostBuffer", frozen)]
 pub(crate) struct PyMappedHostBuffer {
     inner: MappedHostBuffer,
 }

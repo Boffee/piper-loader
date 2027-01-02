@@ -95,8 +95,8 @@ flowchart TD
 | `python_engines` | 2 | `py_slices` | `src/piper_loader/_slices.py`, `src/piper_loader/_slice_layout.py`, `src/piper_loader/_slice_rebalance.py`, `src/piper_loader/_slice_runtime.py` | GPU-indexed EWMA slice loader over SlotDirectory and HostMailbox | `py_checkpoint`, `py_host_store`, `py_packing`, `py_quantized`, `py_staging` |
 | `python_engines` | 1 | `py_staging` | `src/piper_loader/_staging.py` | Internal host-to-GPU transfer helpers, StreamPair, and MailboxHandle | `ffi_core`, `py_checkpoint`, `py_host_store`, `py_packing` |
 | `python_engines` | 2 | `py_tables` | `src/piper_loader/_tables.py`, `src/piper_loader/_table_ops.py` | Unified row-table loader over Rust RowStore and HostMailbox | `ffi_core`, `py_checkpoint`, `py_host_store`, `py_packing`, `py_quantized`, `py_staging` |
-| `python_primitives` | 1 | `py_checkpoint` | `src/piper_loader/checkpoint.py`, `src/piper_loader/_safetensors.py` | FileTensor, SafetensorsIndex, QuantizedWeightSpec, and piper_quantization v3 envelope codec | `ffi_core`, `py_packing` |
-| `python_primitives` | 1 | `py_host_store` | `src/piper_loader/host_store.py` | Public HostStore and GpuRuntime facades with ctypes/pointer validation | `ffi_core`, `py_checkpoint` |
+| `python_primitives` | 1 | `py_checkpoint` | `src/piper_loader/checkpoint.py` | FileTensor, SafetensorsIndex, QuantizedWeightSpec, and piper_quantization v3 envelope codec | `ffi_core`, `py_packing` |
+| `python_primitives` | 1 | `py_host_store` | `src/piper_loader/host_store.py` | Public HostStore and GpuRuntime facades with pointer and tensor validation | `ffi_core`, `py_checkpoint` |
 | `python_primitives` | 2 | `py_packing` | `src/piper_loader/_packing.py` | Shared 64B-aligned record packing, target installation, and boundary validators | — |
 | `ffi_boundary` | 1 | `ffi_core` | `src/gpu.rs`, `src/guards.rs`, `src/host_store.rs`, `src/lib.rs`, `src/mailbox.rs`, `src/piper_loader/_core.pyi`, `src/row_store.rs`, `src/safetensors.rs` | GIL-released PyO3 Rust <-> Python extension (_core) and type stubs | `rust_error`, `rust_gpu_ffi`, `rust_host_memory`, `rust_host_store`, `rust_row_store`, `rust_safetensors` |
 | `rust_runtime` | 1 | `rust_host_store` | `crates/piper-loader-core/src/host_store` | 3-tier read-only HostStore, chunk arena, pinned DMA batching, MailboxStager, and standalone HostStateMap | `rust_direct_io`, `rust_error`, `rust_gpu_ffi`, `rust_host_memory`, `rust_row_store`, `rust_safetensors`, `rust_ticket_ring` |
@@ -108,7 +108,7 @@ flowchart TD
 | `rust_primitives` | 1 | `rust_host_memory` | `crates/piper-loader-core/src/host_memory.rs` | Pure OS page-aligned host memory allocations, alignment helpers, and OS/cgroup/WDDM budget probing | `rust_error` |
 | `rust_primitives` | 1 | `rust_row_cache` | `crates/piper-loader-core/src/row_cache` | Scan-resistant S3-FIFO row cache with flat open-addressed lookup table | `rust_error` |
 | `rust_primitives` | 1 | `rust_safetensors` | `crates/piper-loader-core/src/safetensors` | Handle-free .safetensors parsing, bounds/depth/symlink checks, FileFingerprint, and FileTensor algebra | `rust_error` |
-| `rust_primitives` | 1 | `rust_ticket_ring` | `crates/piper-loader-core/src/ticket_ring.rs` | Monotonic lock-free GPU completion TicketRing tracking in-flight async DMA lifetimes | `rust_error`, `rust_gpu_ffi` |
+| `rust_primitives` | 1 | `rust_ticket_ring` | `crates/piper-loader-core/src/ticket_ring.rs` | Monotonic GPU completion TicketRing with lock-free watermark reads tracking in-flight async DMA lifetimes | `rust_error`, `rust_gpu_ffi` |
 
 ## Enforced Structural Ceilings
 

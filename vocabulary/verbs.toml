@@ -58,6 +58,7 @@ resize = "Adjust active GPU residency or table capacity at a step boundary (`res
 scatter = "Write decoded bytes from a contiguous window into disjoint destination ranges (`scatter_copy_from_window`)."
 slice = "[Scoped] Verb: extract contiguous, strided, or gathered elements (`slice_contiguous_elements`, `slice_host`); Noun: indexed tensor slice managed by `SliceLoader` (`offload_slices`, `resident_slices`) or Rust byte slice (`get_slice`)."
 split = "Partition a tensor or spec into chunks along a dimension (PyTorch `Tensor.split` parity)."
+stack = "Combine matching tensors or specs along a new dimension (PyTorch `torch.stack` parity)."
 to = "Convert a value into another representation (`to_meta`, `to_python_error`, `to_usize`)."
 unbind = "Remove a dimension by splitting into a tuple of slices (PyTorch `Tensor.unbind` parity)."
 with = "Execute a scoped helper with a temporary resource or construct an updated value (`with_caller_scratch`, `with_segments`)."

@@ -276,7 +276,7 @@ fn read_scatter_into_parallel_40_shards_layouts_and_oversized() {
 
             // Gather slice.
             let gspans = [(4096u64, 211usize), (9001, 333)];
-            owned_layouts.push((s, SliceLayout::gather(0, gspans), cursor, 544));
+            owned_layouts.push((s, SliceLayout::gather(gspans), cursor, 544));
             for (o, l) in gspans {
                 expected.extend_from_slice(&shard_data[s][o as usize..o as usize + l]);
             }

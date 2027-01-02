@@ -14,10 +14,11 @@ use piper_loader_core::{
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 
 use crate::gpu::{PyGpuRuntime, PyMappedHostBuffer};
-use crate::guards::{PyDeviceSynchronizeGuard, PyEntryGuard};
-use crate::host_store::{PyHostStateMap, PyHostStore};
+use crate::guards::PyDeviceSynchronizeGuard;
+use crate::host_store::{PyEntryGuard, PyHostStateMap, PyHostStore};
 use crate::mailbox::PyMailboxStager;
 use crate::row_store::PyRowStore;
 use crate::safetensors::{PyFileTensor, PyFileTensorIdentity, PySafetensorsIndex};
@@ -44,6 +45,24 @@ pub(crate) fn run_detached_if_attached<R: Send>(callback: impl FnOnce() -> R + S
         py.detach(task)
     })
     .unwrap_or_else(|| (slot.take().expect("closure invoked once"))())
+}
+
+/// Drop retained Python objects while attached to the Python runtime; during late
+/// `Py_FinalizeEx` teardown (`Python::try_attach` returns `None`), forget them rather
+/// than triggering a detached `Py<PyAny>::drop` failure.
+pub(crate) fn drop_python_objects_if_attached(objects: Vec<Py<PyAny>>) {
+    if objects.is_empty() {
+        return;
+    }
+    let mut slot = Some(objects);
+    if Python::try_attach(|_py| {
+        drop(slot.take());
+    })
+    .is_none()
+        && let Some(leaked) = slot.take()
+    {
+        std::mem::forget(leaked);
+    }
 }
 
 pub(crate) fn validate_host_pointer_range(pointer: usize, size_bytes: usize) -> PyResult<()> {
@@ -91,10 +110,24 @@ fn resolve_default_ram_budgets() -> (usize, usize) {
     core_resolve_default_ram_budgets()
 }
 
+#[pyfunction]
+fn copy_host_bytes<'py>(
+    py: Python<'py>,
+    pointer: usize,
+    size_bytes: usize,
+) -> PyResult<Bound<'py, PyBytes>> {
+    validate_host_pointer_range(pointer, size_bytes)?;
+    // SAFETY: `validate_host_pointer_range` checked non-null, non-wrapping, `<= isize::MAX`;
+    // Python caller passes `data_ptr()` and `nbytes` of a live contiguous CPU tensor.
+    let bytes = unsafe { slice_host(pointer, size_bytes) };
+    Ok(PyBytes::new(py, bytes))
+}
+
 #[pymodule]
 fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("CheckpointError", module.py().get_type::<CheckpointError>())?;
     module.add_function(wrap_pyfunction!(resolve_default_ram_budgets, module)?)?;
+    module.add_function(wrap_pyfunction!(copy_host_bytes, module)?)?;
     module.add_class::<PyFileTensorIdentity>()?;
     module.add_class::<PyFileTensor>()?;
     module.add_class::<PySafetensorsIndex>()?;

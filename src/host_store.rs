@@ -1,22 +1,26 @@
-//! PyO3 bindings for `HostStore` and `HostStateMap`.
+//! PyO3 bindings for `HostStore`, `EntryGuard`, and `HostStateMap`.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use parking_lot::Mutex;
 use piper_loader_core::{
-    DEFAULT_CHUNK_BYTES, EntryBacking, EntryId, FileTensor, HostStateMap, HostStore,
-    HostStoreConfig, LoaderError, PackedField, PackedFieldSource, StreamHandle,
-    resolve_default_ram_budgets,
+    DEFAULT_CHUNK_BYTES, EntryBacking, EntryId, HostStateMap, HostStore, HostStoreConfig,
+    LoaderError, PackedField, PackedFieldSource, StreamHandle, resolve_default_ram_budgets,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::PyTuple;
 
 use crate::gpu::PyGpuRuntime;
 use crate::safetensors::PyFileTensor;
-use crate::{slice_host, slice_host_mut, to_python_error, validate_host_pointer_range};
+use crate::{
+    drop_python_objects_if_attached, run_detached_if_attached, slice_host, slice_host_mut,
+    to_python_error, validate_host_pointer_range,
+};
 
-#[pyclass(name = "HostStore")]
+#[pyclass(name = "HostStore", frozen)]
 #[derive(Clone)]
 pub(crate) struct PyHostStore {
     pub(crate) inner: Arc<HostStore>,
@@ -52,32 +56,12 @@ impl PyHostStore {
         })
     }
 
-    fn register_file_tensor(&self, file_tensor: &PyFileTensor) -> PyResult<u64> {
-        let nbytes = usize::try_from(file_tensor.inner.nbytes)
-            .map_err(|_| PyValueError::new_err("file tensor nbytes exceeds addressable memory"))?;
-        match file_tensor.inner.segments.as_ref() {
-            [] => Err(PyValueError::new_err("empty FileTensor segments")),
-            [only] => self
-                .inner
-                .register_entry(EntryBacking::File {
-                    fingerprint: Arc::clone(&only.fingerprint),
-                    layout: only.layout.clone(),
-                    nbytes,
-                })
-                .map(|id| id.0)
-                .map_err(to_python_error),
-            segments => {
-                let mut fields = Vec::with_capacity(segments.len());
-                push_tensor_segments(&mut fields, 0, nbytes, &file_tensor.inner)?;
-                self.inner
-                    .register_entry(EntryBacking::PackedRecord {
-                        record_stride_bytes: nbytes,
-                        fields,
-                    })
-                    .map(|id| id.0)
-                    .map_err(to_python_error)
-            }
-        }
+    #[pyo3(signature = (file_tensor, deduplicate = false))]
+    fn register_file_tensor(&self, file_tensor: &PyFileTensor, deduplicate: bool) -> PyResult<u64> {
+        self.inner
+            .register_file_tensor(&file_tensor.inner, deduplicate)
+            .map(|id| id.0)
+            .map_err(to_python_error)
     }
 
     fn register_cpu_pointer(
@@ -100,35 +84,78 @@ impl PyHostStore {
 
     fn register_packed_record(
         &self,
+        py: Python<'_>,
         record_stride_bytes: usize,
         file_fields: Vec<(usize, PyRef<'_, PyFileTensor>)>,
-        memory_fields: Vec<(usize, Vec<u8>)>,
+        memory_fields: Vec<(usize, usize, usize)>,
     ) -> PyResult<u64> {
+        if record_stride_bytes > isize::MAX as usize {
+            return Err(PyValueError::new_err(format!(
+                "entry byte size ({record_stride_bytes}) exceeds isize::MAX"
+            )));
+        }
+        for &(record_offset, pointer, size_bytes) in &memory_fields {
+            validate_host_pointer_range(pointer, size_bytes)?;
+            let end = record_offset
+                .checked_add(size_bytes)
+                .ok_or_else(|| PyValueError::new_err("packed field offset + nbytes overflowed"))?;
+            if end > record_stride_bytes {
+                return Err(PyValueError::new_err(format!(
+                    "packed field range [{record_offset}..{end}) exceeds record_stride_bytes {record_stride_bytes}"
+                )));
+            }
+        }
         let mut fields = Vec::with_capacity(file_fields.len() + memory_fields.len());
         for (record_offset, file_tensor) in file_fields {
             let nbytes = usize::try_from(file_tensor.inner.nbytes).map_err(|_| {
                 PyValueError::new_err("packed field nbytes exceeds addressable memory")
             })?;
-            let end = record_offset
+            let limit_offset = record_offset
                 .checked_add(nbytes)
                 .ok_or_else(|| PyValueError::new_err("packed field exceeds record_stride_bytes"))?;
-            push_tensor_segments(&mut fields, record_offset, end, &file_tensor.inner)?;
+            let mut cursor = record_offset;
+            for segment in file_tensor.inner.segments.iter() {
+                let segment_bytes = usize::try_from(segment.nbytes).map_err(|_| {
+                    PyValueError::new_err("file tensor nbytes exceeds addressable memory")
+                })?;
+                let next = cursor
+                    .checked_add(segment_bytes)
+                    .ok_or_else(|| PyValueError::new_err("packed segment offset overflowed"))?;
+                if next > limit_offset {
+                    return Err(PyValueError::new_err("packed segment exceeds field nbytes"));
+                }
+                fields.push(PackedField {
+                    record_offset: cursor,
+                    nbytes: segment_bytes,
+                    source: PackedFieldSource::File {
+                        fingerprint: Arc::clone(&segment.fingerprint),
+                        layout: segment.layout.clone(),
+                        nbytes: segment_bytes,
+                    },
+                });
+                cursor = next;
+            }
         }
-        for (record_offset, data) in memory_fields {
-            let nbytes = data.len();
-            fields.push(PackedField {
-                record_offset,
-                nbytes,
-                source: PackedFieldSource::Memory(Arc::new(data)),
-            });
-        }
-        self.inner
-            .register_entry(EntryBacking::PackedRecord {
+        let host = Arc::clone(&self.inner);
+        py.detach(move || {
+            for (record_offset, pointer, size_bytes) in memory_fields {
+                // SAFETY: `validate_host_pointer_range` checked non-null, non-wrapping, and
+                // `<= isize::MAX`; Python caller keeps every contiguous CPU source tensor alive
+                // in a local list across this synchronous call.
+                let data = unsafe { slice_host(pointer, size_bytes) }.to_vec();
+                fields.push(PackedField {
+                    record_offset,
+                    nbytes: size_bytes,
+                    source: PackedFieldSource::Memory(Arc::new(data)),
+                });
+            }
+            host.register_entry(EntryBacking::PackedRecord {
                 record_stride_bytes,
                 fields,
             })
             .map(|id| id.0)
-            .map_err(to_python_error)
+        })
+        .map_err(to_python_error)
     }
 
     fn unregister_entry(&self, py: Python<'_>, entry_id: u64) -> PyResult<()> {
@@ -137,7 +164,17 @@ impl PyHostStore {
             .map_err(to_python_error)
     }
 
-    #[pyo3(signature = (entry_ids, destination_gpu_pointers, stream, device_id = None, pinned_only = false))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        entry_ids,
+        destination_gpu_pointers,
+        stream,
+        device_id = None,
+        pinned_only = false,
+        guard = None,
+        keep_alive = None,
+        synchronize = false
+    ))]
     fn transfer_batch_to_gpu(
         &self,
         py: Python<'_>,
@@ -146,10 +183,24 @@ impl PyHostStore {
         stream: usize,
         device_id: Option<i32>,
         pinned_only: bool,
+        guard: Option<&PyEntryGuard>,
+        keep_alive: Option<Vec<Py<PyAny>>>,
+        synchronize: bool,
     ) -> PyResult<Option<u64>> {
+        if let Some(entry_guard) = guard {
+            entry_guard.validate_owner(&self.inner, device_id)?;
+        } else if !synchronize
+            && keep_alive
+                .as_ref()
+                .is_some_and(|objects| !objects.is_empty())
+        {
+            return Err(PyValueError::new_err(
+                "keep_alive on an async transfer_batch_to_gpu requires a guard",
+            ));
+        }
         let host = Arc::clone(&self.inner);
         let ids: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
-        let (result, sync_failed) = py.detach(move || {
+        let (result, sync_failed, post_sync) = py.detach(move || {
             let sync_failed = AtomicBool::new(false);
             // SAFETY: Python caller passes live destination GPU allocations of sufficient size
             // for each entry in `ids` and a valid stream handle belonging to `device_id`.
@@ -163,14 +214,50 @@ impl PyHostStore {
                     pinned_only,
                 )
             };
-            (res, sync_failed.load(Ordering::Acquire))
+            let post_sync = if synchronize
+                && let Ok(Some(ticket)) = res
+                && ticket > 0
+            {
+                Some(host.synchronize_ticket(ticket, device_id))
+            } else {
+                None
+            };
+            (res, sync_failed.load(Ordering::Acquire), post_sync)
         });
         if sync_failed {
             // Tier-1 leak-over-UAF: fallback stream synchronization failed so the GPU may still
-            // reference `HostStore` pinned or staging memory.
+            // reference `HostStore` pinned/staging memory and caller destination buffers.
             std::mem::forget(Arc::clone(&self.inner));
+            if let Some(objects) = keep_alive {
+                std::mem::forget(objects);
+            }
+            return result.map_err(to_python_error);
         }
-        result.map_err(to_python_error)
+        match (result, post_sync) {
+            (Ok(Some(_)), Some(Ok(()))) => Ok(Some(0)),
+            (Ok(Some(ticket)), Some(Err(sync_error))) => {
+                // Tier-1 leak-over-UAF: H2D DMA was submitted with `ticket`, so either anchor it
+                // atomically on `guard` or leak backing + destinations before returning the error.
+                if let Some(entry_guard) = guard {
+                    entry_guard.record_ticket_inner(stream as u64, ticket, keep_alive);
+                } else {
+                    std::mem::forget(Arc::clone(&self.inner));
+                    if let Some(objects) = keep_alive {
+                        std::mem::forget(objects);
+                    }
+                }
+                Err(to_python_error(sync_error))
+            }
+            (Ok(Some(ticket)), None) => {
+                if ticket > 0
+                    && let Some(entry_guard) = guard
+                {
+                    entry_guard.record_ticket_inner(stream as u64, ticket, keep_alive);
+                }
+                Ok(Some(ticket))
+            }
+            (other, _) => other.map_err(to_python_error),
+        }
     }
 
     fn is_all_pinned(&self, py: Python<'_>, entry_ids: Vec<u64>) -> bool {
@@ -248,29 +335,416 @@ impl PyHostStore {
     }
 
     #[getter]
-    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let stats = self.inner.stats();
-        let dict = PyDict::new(py);
-        dict.set_item("pinned_used_bytes", stats.pinned_used_bytes)?;
-        dict.set_item("pinned_reserved_bytes", stats.pinned_reserved_bytes)?;
-        dict.set_item("pageable_used_bytes", stats.pageable_used_bytes)?;
-        dict.set_item("pageable_reserved_bytes", stats.pageable_reserved_bytes)?;
-        dict.set_item("max_pinned_bytes", stats.max_pinned_bytes)?;
-        dict.set_item("max_pageable_bytes", stats.max_pageable_bytes)?;
-        dict.set_item("num_pinned_entries", stats.num_pinned_entries)?;
-        dict.set_item("num_pageable_entries", stats.num_pageable_entries)?;
-        dict.set_item("pinned_hits", stats.pinned_hits)?;
-        dict.set_item("pageable_hits", stats.pageable_hits)?;
-        dict.set_item("disk_reads", stats.disk_reads)?;
-        dict.set_item("promotions", stats.promotions)?;
-        dict.set_item("demotions", stats.demotions)?;
-        Ok(dict)
+        PyTuple::new(
+            py,
+            [
+                stats.pinned_used_bytes as u64,
+                stats.pinned_reserved_bytes as u64,
+                stats.pageable_used_bytes as u64,
+                stats.pageable_reserved_bytes as u64,
+                stats.max_pinned_bytes as u64,
+                stats.max_pageable_bytes as u64,
+                stats.num_pinned_entries as u64,
+                stats.num_pageable_entries as u64,
+                stats.pinned_hits,
+                stats.pageable_hits,
+                stats.disk_reads,
+                stats.promotions,
+                stats.demotions,
+            ],
+        )
+    }
+}
+
+// --- EntryGuard (RAII DMA ticket + private HostStore entry teardown) --------
+
+#[derive(Default)]
+struct StreamPending {
+    max_ticket: u64,
+    retained: VecDeque<(u64, Vec<Py<PyAny>>)>,
+}
+
+impl StreamPending {
+    fn prune_up_to(&mut self, ticket: u64, dropped: &mut Vec<Py<PyAny>>) {
+        while self
+            .retained
+            .front()
+            .is_some_and(|(batch_ticket, _)| *batch_ticket <= ticket)
+        {
+            if let Some((_, objects)) = self.retained.pop_front() {
+                dropped.extend(objects);
+            }
+        }
+    }
+
+    fn drain_all(self, output: &mut Vec<Py<PyAny>>) {
+        for (_, objects) in self.retained {
+            output.extend(objects);
+        }
+    }
+}
+
+struct EntryGuardState {
+    owned_ids: HashSet<u64>,
+    streams: HashMap<u64, StreamPending>,
+}
+
+/// RAII teardown guard for `ModelLoader` that owns pending DMA ticket tracking
+/// + destination buffer retention and unregisters private `HostStore` entries
+/// deterministically on `Drop` without Python `__del__` hooks.
+#[pyclass(name = "EntryGuard", frozen)]
+pub(crate) struct PyEntryGuard {
+    store: Arc<HostStore>,
+    device_id: Option<i32>,
+    tier_group_id: u64,
+    state: Mutex<EntryGuardState>,
+}
+
+impl PyEntryGuard {
+    fn validate_owner(&self, store: &Arc<HostStore>, device_id: Option<i32>) -> PyResult<()> {
+        if !Arc::ptr_eq(&self.store, store) {
+            return Err(PyValueError::new_err(
+                "guard does not belong to this HostStore",
+            ));
+        }
+        if let (Some(expected), Some(actual)) = (self.device_id, device_id)
+            && expected != actual
+        {
+            return Err(PyValueError::new_err(format!(
+                "guard device_id ({expected}) != transfer device_id ({actual})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn record_ticket_inner(&self, stream: u64, ticket: u64, keep_alive: Option<Vec<Py<PyAny>>>) {
+        if ticket == 0 {
+            return;
+        }
+        let watermark = self.store.get_completed_watermark(self.device_id);
+        let mut dropped: Vec<Py<PyAny>> = Vec::new();
+        {
+            let mut state = self.state.lock();
+            if watermark > 0 {
+                for pending in state.streams.values_mut() {
+                    pending.prune_up_to(watermark, &mut dropped);
+                }
+            }
+            let entry = state.streams.entry(stream).or_default();
+            if ticket > entry.max_ticket {
+                entry.max_ticket = ticket;
+            }
+            if let Some(objects) = keep_alive
+                && !objects.is_empty()
+            {
+                if let Some((last_ticket, last_objects)) = entry.retained.back_mut()
+                    && *last_ticket == ticket
+                {
+                    last_objects.extend(objects);
+                } else {
+                    entry.retained.push_back((ticket, objects));
+                }
+            }
+        }
+        drop(dropped);
+    }
+
+    fn clear_stream_up_to(
+        streams: &mut HashMap<u64, StreamPending>,
+        stream: u64,
+        ticket: u64,
+        dropped: &mut Vec<Py<PyAny>>,
+    ) {
+        let remove_stream = streams
+            .get(&stream)
+            .is_some_and(|pending| pending.max_ticket <= ticket);
+        if remove_stream {
+            if let Some(pending) = streams.remove(&stream) {
+                pending.drain_all(dropped);
+            }
+        } else if let Some(pending) = streams.get_mut(&stream) {
+            pending.prune_up_to(ticket, dropped);
+        }
+    }
+
+    fn synchronize_all_tickets(store: &HostStore, device_id: Option<i32>, tickets: &[u64]) -> bool {
+        let mut all_ok = true;
+        for &ticket in tickets {
+            if store.synchronize_ticket(ticket, device_id).is_err() {
+                all_ok = false;
+            }
+        }
+        all_ok
+    }
+
+    fn unregister_ids(store: &HostStore, ids: &[u64]) -> (Vec<u64>, Option<LoaderError>) {
+        let mut failed = Vec::new();
+        let mut first_error: Option<LoaderError> = None;
+        for &id in ids {
+            if let Err(error) = store.unregister_entry(EntryId(id)) {
+                failed.push(id);
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        (failed, first_error)
+    }
+
+    fn unregister_selected(&self, py: Python<'_>, filter: Option<Vec<u64>>) -> PyResult<()> {
+        if filter.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(());
+        }
+        let ids: Vec<u64> = {
+            let mut state = self.state.lock();
+            if !state.streams.is_empty() {
+                return Err(to_python_error(LoaderError::State(
+                    "cannot unregister owned entries while GPU DMA tickets are still pending"
+                        .into(),
+                )));
+            }
+            match filter {
+                Some(requested) => requested
+                    .into_iter()
+                    .filter(|entry_id| state.owned_ids.remove(entry_id))
+                    .collect(),
+                None => state.owned_ids.drain().collect(),
+            }
+        };
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let store = Arc::clone(&self.store);
+        let (failed, first_error) = py.detach(move || Self::unregister_ids(store.as_ref(), &ids));
+        if !failed.is_empty() {
+            self.state.lock().owned_ids.extend(failed);
+        }
+        match first_error {
+            Some(error) => Err(to_python_error(error)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for PyEntryGuard {
+    fn drop(&mut self) {
+        let store = Arc::clone(&self.store);
+        let owner_id = self.tier_group_id;
+        run_detached_if_attached(move || store.clear_tier_groups(owner_id));
+        let (tickets, ids, retained) = {
+            let mut state = self.state.lock();
+            let mut tickets = Vec::with_capacity(state.streams.len());
+            let mut retained = Vec::new();
+            for (_, pending) in state.streams.drain() {
+                tickets.push(pending.max_ticket);
+                pending.drain_all(&mut retained);
+            }
+            let ids: Vec<u64> = state.owned_ids.drain().collect();
+            (tickets, ids, retained)
+        };
+        if tickets.is_empty() && ids.is_empty() {
+            drop_python_objects_if_attached(retained);
+            return;
+        }
+
+        let synchronize_ok = if tickets.is_empty() {
+            true
+        } else {
+            let store = Arc::clone(&self.store);
+            let device_id = self.device_id;
+            run_detached_if_attached(move || {
+                Self::synchronize_all_tickets(store.as_ref(), device_id, &tickets)
+            })
+        };
+
+        if !synchronize_ok {
+            // Tier-1 leak-over-UAF: ticket sync failed (e.g., during graph capture), so keep
+            // both source pinned RAM (`HostStore`) and destination GPU buffers alive, and
+            // skip unregistering entries that may still be in flight.
+            std::mem::forget(Arc::clone(&self.store));
+            std::mem::forget(retained);
+            return;
+        }
+
+        drop_python_objects_if_attached(retained);
+        if !ids.is_empty() {
+            let store = Arc::clone(&self.store);
+            let (_, first_error) =
+                run_detached_if_attached(move || Self::unregister_ids(store.as_ref(), &ids));
+            if first_error.is_some() {
+                // Tier-1 leak-over-UAF: unregister_entry failed a lease sync, so retain
+                // `HostStore` chunks rather than risking freeing memory under active DMA.
+                std::mem::forget(Arc::clone(&self.store));
+            }
+        }
+    }
+}
+
+#[pymethods]
+impl PyEntryGuard {
+    #[new]
+    #[pyo3(signature = (store, device_id = None))]
+    fn new(py: Python<'_>, store: &PyHostStore, device_id: Option<i32>) -> Self {
+        let inner = Arc::clone(&store.inner);
+        let tier_group_id = py.detach(move || inner.allocate_tier_group_id());
+        Self {
+            store: Arc::clone(&store.inner),
+            device_id,
+            tier_group_id,
+            state: Mutex::new(EntryGuardState {
+                owned_ids: HashSet::new(),
+                streams: HashMap::new(),
+            }),
+        }
+    }
+
+    #[pyo3(signature = (groups, num_prefetch_groups = 0))]
+    fn set_tier_groups(&self, py: Python<'_>, groups: Vec<Vec<u64>>, num_prefetch_groups: usize) {
+        let store = Arc::clone(&self.store);
+        let owner_id = self.tier_group_id;
+        let mapped: Vec<Vec<EntryId>> = groups
+            .into_iter()
+            .map(|group| group.into_iter().map(EntryId).collect())
+            .collect();
+        py.detach(move || store.set_tier_groups(owner_id, mapped, num_prefetch_groups));
+    }
+
+    fn clear_tier_groups(&self, py: Python<'_>) {
+        let store = Arc::clone(&self.store);
+        let owner_id = self.tier_group_id;
+        py.detach(move || store.clear_tier_groups(owner_id));
+    }
+
+    fn prefetch_entries(&self, py: Python<'_>, entry_ids: Vec<u64>) {
+        let store = Arc::clone(&self.store);
+        let owner_id = self.tier_group_id;
+        let device_id = self.device_id;
+        if entry_ids.is_empty() {
+            py.detach(move || store.clear_prefetch(owner_id));
+            return;
+        }
+        let mapped: Vec<EntryId> = entry_ids.into_iter().map(EntryId).collect();
+        py.detach(move || store.prefetch_entries(owner_id, &mapped, device_id));
+    }
+
+    fn clear_prefetch(&self, py: Python<'_>) {
+        let store = Arc::clone(&self.store);
+        let owner_id = self.tier_group_id;
+        py.detach(move || store.clear_prefetch(owner_id));
+    }
+
+    fn track_entries(&self, entry_ids: Vec<u64>) {
+        if entry_ids.is_empty() {
+            return;
+        }
+        self.state.lock().owned_ids.extend(entry_ids);
+    }
+
+    fn unregister_entries(&self, py: Python<'_>, entry_ids: Vec<u64>) -> PyResult<()> {
+        self.unregister_selected(py, Some(entry_ids))
+    }
+
+    fn unregister_all(&self, py: Python<'_>) -> PyResult<()> {
+        self.clear_tier_groups(py);
+        self.unregister_selected(py, None)
+    }
+
+    fn leak(&self, py: Python<'_>) {
+        self.clear_tier_groups(py);
+        let (had_entries_or_tickets, retained) = {
+            let mut state = self.state.lock();
+            let had = !state.owned_ids.is_empty() || !state.streams.is_empty();
+            state.owned_ids.clear();
+            let mut retained = Vec::new();
+            for (_, pending) in state.streams.drain() {
+                pending.drain_all(&mut retained);
+            }
+            (had, retained)
+        };
+        if had_entries_or_tickets || !retained.is_empty() {
+            // Tier-1 leak-over-UAF: GPU quiescence failed during explicit teardown, so disarm
+            // `Drop` and retain `HostStore` + destination buffers rather than deadlocking on
+            // leaked `EntryReadLease`s or freeing memory under active GPU work.
+            std::mem::forget(Arc::clone(&self.store));
+            std::mem::forget(retained);
+        }
+    }
+
+    fn has_pending_tickets(&self) -> bool {
+        !self.state.lock().streams.is_empty()
+    }
+
+    fn collect_pending_tickets(&self) -> Vec<(u64, u64)> {
+        self.state
+            .lock()
+            .streams
+            .iter()
+            .map(|(&stream, pending)| (stream, pending.max_ticket))
+            .collect()
+    }
+
+    #[pyo3(signature = (stream, ticket, keep_alive = None))]
+    fn record_ticket(&self, stream: u64, ticket: u64, keep_alive: Option<Vec<Py<PyAny>>>) {
+        self.record_ticket_inner(stream, ticket, keep_alive);
+    }
+
+    fn clear_ticket(&self, stream: u64, ticket: u64) {
+        let mut dropped: Vec<Py<PyAny>> = Vec::new();
+        {
+            let mut state = self.state.lock();
+            Self::clear_stream_up_to(&mut state.streams, stream, ticket, &mut dropped);
+        }
+        drop(dropped);
+    }
+
+    fn drain_tickets(&self, py: Python<'_>) -> PyResult<()> {
+        let pending: Vec<(u64, u64)> = {
+            let state = self.state.lock();
+            if state.streams.is_empty() {
+                return Ok(());
+            }
+            state
+                .streams
+                .iter()
+                .map(|(&stream, stream_pending)| (stream, stream_pending.max_ticket))
+                .collect()
+        };
+        let store = Arc::clone(&self.store);
+        let device_id = self.device_id;
+        let (succeeded, first_error) = py.detach(move || {
+            let mut succeeded = Vec::with_capacity(pending.len());
+            let mut first_error: Option<LoaderError> = None;
+            for (stream, ticket) in pending {
+                match store.synchronize_ticket(ticket, device_id) {
+                    Ok(()) => succeeded.push((stream, ticket)),
+                    Err(error) if first_error.is_none() => first_error = Some(error),
+                    Err(_) => {}
+                }
+            }
+            (succeeded, first_error)
+        });
+        if !succeeded.is_empty() {
+            let mut dropped = Vec::new();
+            {
+                let mut state = self.state.lock();
+                for (stream, ticket) in succeeded {
+                    Self::clear_stream_up_to(&mut state.streams, stream, ticket, &mut dropped);
+                }
+            }
+            drop(dropped);
+        }
+        match first_error {
+            Some(error) => Err(to_python_error(error)),
+            None => Ok(()),
+        }
     }
 }
 
 // --- HostStateMap (RAII exclusive state directory) --------------------------
 
-#[pyclass(name = "HostStateMap")]
+#[pyclass(name = "HostStateMap", frozen)]
 pub(crate) struct PyHostStateMap {
     pub(crate) inner: Arc<HostStateMap>,
 }
@@ -393,7 +867,7 @@ impl PyHostStateMap {
         )?;
         let map = Arc::clone(&self.inner);
         py.detach(move || -> Result<Vec<bool>, LoaderError> {
-            // SAFETY: `validate_state_batch` verified bounds; caller keeps CPU buffer alive.
+            // SAFETY: `validate_state_batch` verified bounds; caller keeps initialized CPU buffer alive.
             let buffer = unsafe { slice_host_mut(destination_pointer, destination_bytes) };
             map.read_batch_into(&ids, buffer)
         })
@@ -409,36 +883,6 @@ impl PyHostStateMap {
         let map = Arc::clone(&self.inner);
         py.detach(move || map.clear());
     }
-}
-
-fn push_tensor_segments(
-    fields: &mut Vec<PackedField>,
-    start_offset: usize,
-    limit_offset: usize,
-    tensor: &FileTensor,
-) -> PyResult<()> {
-    let mut cursor = start_offset;
-    for segment in tensor.segments.iter() {
-        let segment_bytes = usize::try_from(segment.nbytes)
-            .map_err(|_| PyValueError::new_err("file tensor nbytes exceeds addressable memory"))?;
-        let next = cursor
-            .checked_add(segment_bytes)
-            .ok_or_else(|| PyValueError::new_err("packed segment offset overflowed"))?;
-        if next > limit_offset {
-            return Err(PyValueError::new_err("packed segment exceeds field nbytes"));
-        }
-        fields.push(PackedField {
-            record_offset: cursor,
-            nbytes: segment_bytes,
-            source: PackedFieldSource::File {
-                fingerprint: Arc::clone(&segment.fingerprint),
-                layout: segment.layout.clone(),
-                nbytes: segment_bytes,
-            },
-        });
-        cursor = next;
-    }
-    Ok(())
 }
 
 fn build_entry_targets(

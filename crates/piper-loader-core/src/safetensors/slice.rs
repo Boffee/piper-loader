@@ -138,6 +138,60 @@ impl FileTensor {
         })
     }
 
+    /// Zero-read stacking of matching tensors along a new leading `dim=0`.
+    pub fn stack(parts: &[&FileTensor], dim: isize) -> Result<Self> {
+        let Some(&first) = parts.first() else {
+            return Err(LoaderError::InvalidArgument(
+                "FileTensor::stack requires a non-empty sequence of tensors".into(),
+            ));
+        };
+        let axis = normalize_dim(dim, first.shape.len() + 1)?;
+        if axis != 0 {
+            return Err(LoaderError::InvalidArgument(format!(
+                "FileTensor::stack only supports dim=0; got dim={dim}"
+            )));
+        }
+        let first_segment = first.first_segment()?;
+        if parts.len() as u64 > i64::MAX as u64 {
+            return Err(LoaderError::InvalidArgument(
+                "stacked dim0 size exceeds i64::MAX".into(),
+            ));
+        }
+        let mut total_nbytes = 0u64;
+        let mut raw_segments: Vec<FileSegment> = Vec::with_capacity(parts.len());
+        for (index, &part) in parts.iter().enumerate() {
+            if part.dtype != first.dtype {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "FileTensor::stack entry {index} dtype {:?} != entry 0 dtype {:?}",
+                    part.dtype, first.dtype
+                )));
+            }
+            if part.shape != first.shape {
+                return Err(LoaderError::InvalidArgument(format!(
+                    "FileTensor::stack entry {index} shape {:?} != entry 0 shape {:?}",
+                    part.shape, first.shape
+                )));
+            }
+            if part.segments.is_empty() {
+                return Err(LoaderError::InvalidArgument(
+                    "empty FileTensor segments".into(),
+                ));
+            }
+            total_nbytes = add_u64(total_nbytes, part.nbytes)?;
+            raw_segments.extend(part.segments.iter().cloned());
+        }
+        let mut out_shape = Vec::with_capacity(first.shape.len() + 1);
+        out_shape.push(parts.len());
+        out_shape.extend_from_slice(&first.shape);
+        let segments = coalesce_segments(raw_segments, Arc::clone(&first_segment.fingerprint));
+        Ok(Self {
+            segments,
+            nbytes: total_nbytes,
+            dtype: first.dtype,
+            shape: out_shape,
+        })
+    }
+
     /// Metadata-only reshape preserving exact physical bytes (supports one `-1` dim).
     pub fn reshape(&self, new_shape: &[isize]) -> Result<Self> {
         let total = compute_product_u64(&self.shape)?;
@@ -513,7 +567,7 @@ impl FileTensor {
             }
             let segment = FileSegment {
                 fingerprint: Arc::clone(&only.fingerprint),
-                layout: SliceLayout::gather(0, raw_spans),
+                layout: SliceLayout::gather(raw_spans),
                 nbytes: new_nbytes,
             };
             return Ok(self.with_segments(Arc::from([segment]), new_nbytes, shape));

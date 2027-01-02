@@ -658,7 +658,9 @@ def test_safetensors_checkpoint_error_taxonomy(tmp_path: Path) -> None:
         SafetensorsIndex.open(bad_meta)
 
 
-def test_quantized_weight_spec_logical_metadata_properties(tmp_path: Path) -> None:
+def test_quantized_weight_spec_logical_metadata_properties(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     torch.manual_seed(31)
     q_int8_2d = ConvRotInt8Tensor.from_hp(torch.randn(64, 128, dtype=torch.bfloat16), group_size=64)
     q_int8_5d = ConvRotInt8Tensor.from_hp(
@@ -693,16 +695,27 @@ def test_quantized_weight_spec_logical_metadata_properties(tmp_path: Path) -> No
     assert col_tv.ndim == 2
     assert col_tv.numel() == 32 * 256
 
-    # Unlink backing file first to prove shape/dtype/ndim/numel perform zero disk I/O.
+    # Unlink backing file first to prove shape/dtype/ndim/numel perform zero disk I/O
+    # AND zero repeated `to_meta()` constructions after initialization.
     ckpt.unlink()
+    to_meta_calls = 0
+    orig_to_meta = QuantizedWeightSpec.to_meta
+
+    def _spy_to_meta(self: QuantizedWeightSpec) -> torch.Tensor:
+        nonlocal to_meta_calls
+        to_meta_calls += 1
+        return orig_to_meta(self)
+
+    monkeypatch.setattr(QuantizedWeightSpec, "to_meta", _spy_to_meta)
     for prefix, qw, _, _, _ in entries:
         spec = specs[prefix]
         assert spec.shape == tuple(qw.shape)
         assert spec.dtype is qw.dtype
         assert spec.ndim == qw.ndim
         assert spec.numel() == qw.numel()
-        # Repeated access hits cached logical metadata.
         assert spec.shape == tuple(qw.shape)
+    assert to_meta_calls == 0
+    monkeypatch.undo()
 
     # Also verify metadata after narrow/split on int8 (no cpu_validated_slots).
     narrow_i2d = specs["i2d"].narrow(0, 8, 24)
@@ -710,6 +723,33 @@ def test_quantized_weight_spec_logical_metadata_properties(tmp_path: Path) -> No
     assert narrow_i2d.dtype is torch.bfloat16
     assert narrow_i2d.ndim == 2
     assert narrow_i2d.numel() == 24 * 128
+
+
+def test_file_tensor_identity_symlink_dedup_and_unbind_stack_roundtrip(tmp_path: Path) -> None:
+    src = torch.arange(24, dtype=torch.bfloat16).reshape(2, 3, 4)
+    real_path = tmp_path / "real.safetensors"
+    save_file({"w": src}, real_path)
+    link_path = tmp_path / "alias.safetensors"
+    link_path.symlink_to(real_path)
+
+    ft_real = SafetensorsIndex.open(real_path)["w"]
+    ft_link = SafetensorsIndex.open(link_path)["w"]
+    assert ft_real._get_identity_key() == ft_link._get_identity_key()
+    assert hash(ft_real._get_identity_key()) == hash(ft_link._get_identity_key())
+
+    host = HostStore(
+        GpuRuntime.create_fake(), max_pinned_bytes=1 << 20, max_pageable_bytes=0
+    )
+    assert host._register_cached_file(ft_real) == host._register_cached_file(ft_link)
+
+    # Rust-backed unbind + stack roundtrip across dim=0 and negative dim=-1.
+    u0 = ft_real.unbind(0)
+    assert len(u0) == 2 and all(part.shape == (3, 4) for part in u0)
+    assert torch.equal(FileTensor.stack(u0, dim=0).read_cpu(), src)
+    u_last = ft_real.unbind(-1)
+    assert len(u_last) == 4
+    for col, part in enumerate(u_last):
+        assert part.shape == (2, 3) and torch.equal(part.read_cpu(), src[:, :, col])
 
 
 def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Path) -> None:

@@ -812,3 +812,117 @@ fn file_tensor_unbind_strided_delegation_and_index_iter() {
     assert!(unit_stride.is_contiguous());
     assert_eq!(unit_stride.read_bytes().unwrap(), payload[4..16]);
 }
+
+#[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
+#[test]
+fn file_tensor_stack_and_gather_collapse() {
+    let dir = tempfile::tempdir().unwrap();
+    let s0 = dir.path().join("s0.safetensors");
+    let s1 = dir.path().join("s1.safetensors");
+    let p0: Vec<u8> = (0u8..12).collect();
+    let p1: Vec<u8> = (100u8..112).collect();
+    write_test_safetensors(&s0, &[("a", "U8", &[3, 4], &p0), ("c", "U8", &[2, 6], &p0)]);
+    write_test_safetensors(
+        &s1,
+        &[("b", "U8", &[3, 4], &p1), ("f", "F32", &[3, 1], &p1)],
+    );
+
+    let i0 = SafetensorsIndex::open(&s0, false).unwrap();
+    let i1 = SafetensorsIndex::open(&s1, false).unwrap();
+    let a = i0.get("a").unwrap();
+    let b = i1.get("b").unwrap();
+
+    // Multi-file stack at dim=0 and negative dim=-3.
+    let stacked = FileTensor::stack(&[a, b], 0).unwrap();
+    assert_eq!(stacked.shape, vec![2, 3, 4]);
+    assert_eq!(stacked.nbytes, 24);
+    assert_eq!(stacked.files(), vec![s0.clone(), s1.clone()]);
+    let mut expected = p0.clone();
+    expected.extend_from_slice(&p1);
+    assert_eq!(stacked.read_bytes().unwrap(), expected);
+    assert_eq!(FileTensor::stack(&[a, b], -3).unwrap(), stacked);
+
+    // Adjacent unbind + stack round-trips back to a single contiguous segment!
+    let unbound = stacked.narrow(0, 0, 1).unwrap().reshape(&[3, 4]).unwrap();
+    let rows = unbound.unbind(0).unwrap();
+    let refs: Vec<&FileTensor> = rows.iter().collect();
+    let restacked = FileTensor::stack(&refs, 0).unwrap();
+    assert!(restacked.is_contiguous());
+    assert_eq!(restacked.shape, vec![3, 4]);
+    assert_eq!(restacked.read_bytes().unwrap(), p0);
+
+    // 0-D scalar stacking works at dim=0 and dim=-1.
+    let scalar0 = a
+        .narrow(0, 0, 1)
+        .unwrap()
+        .narrow(1, 0, 1)
+        .unwrap()
+        .reshape(&[])
+        .unwrap();
+    let scalar1 = b
+        .narrow(0, 0, 1)
+        .unwrap()
+        .narrow(1, 0, 1)
+        .unwrap()
+        .reshape(&[])
+        .unwrap();
+    let vec_from_scalars = FileTensor::stack(&[&scalar0, &scalar1], -1).unwrap();
+    assert_eq!(vec_from_scalars.shape, vec![2]);
+    assert_eq!(vec_from_scalars.read_bytes().unwrap(), vec![0, 100]);
+
+    // Validation errors: empty, non-zero axis, shape mismatch, dtype mismatch.
+    assert!(matches!(
+        FileTensor::stack(&[], 0),
+        Err(LoaderError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        FileTensor::stack(&[a, b], 1),
+        Err(LoaderError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        FileTensor::stack(&[a, b], -4),
+        Err(LoaderError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        FileTensor::stack(&[a, i0.get("c").unwrap()], 0),
+        Err(LoaderError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        FileTensor::stack(&[a, &i1.get("f").unwrap().reshape(&[3, 1]).unwrap()], 0),
+        Err(LoaderError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        FileTensor::stack(
+            &[
+                &a.reshape(&[3, 1, 4])
+                    .unwrap()
+                    .narrow(2, 0, 1)
+                    .unwrap()
+                    .reshape(&[3, 1])
+                    .unwrap(),
+                i1.get("f").unwrap()
+            ],
+            0
+        ),
+        Err(LoaderError::InvalidArgument(_))
+    ));
+
+    // SliceLayout::gather canonicalization without fallback_offset.
+    assert_eq!(
+        SliceLayout::gather([]),
+        SliceLayout::Contiguous { offset: 0 }
+    );
+    assert_eq!(
+        SliceLayout::gather([(50, 0), (12, 8)]),
+        SliceLayout::Contiguous { offset: 12 }
+    );
+    assert_eq!(
+        SliceLayout::gather([(10, 4), (20, 4), (30, 4)]),
+        SliceLayout::Strided2D {
+            offset: 10,
+            chunk_bytes: 4,
+            stride_bytes: 10,
+            num_chunks: 3,
+        }
+    );
+}

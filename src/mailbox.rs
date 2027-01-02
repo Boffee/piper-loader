@@ -1,9 +1,9 @@
 //! PyO3 bindings for the bidirectional host-mailbox stager (`MailboxStager`).
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use piper_loader_core::{
     EntryId, LoaderError, MailboxConfig, MailboxStager, MailboxTargetSpec, WeightSlabSpec,
     WeightSpan,
@@ -13,7 +13,10 @@ use pyo3::prelude::*;
 use crate::gpu::PyGpuRuntime;
 use crate::host_store::{PyHostStateMap, PyHostStore};
 use crate::row_store::PyRowStore;
-use crate::{run_detached_if_attached, to_python_error, validate_host_pointer_range};
+use crate::{
+    drop_python_objects_if_attached, run_detached_if_attached, to_python_error,
+    validate_host_pointer_range,
+};
 
 #[derive(FromPyObject)]
 enum PyWeightSlab {
@@ -21,64 +24,82 @@ enum PyWeightSlab {
     Spans(Vec<Vec<(u64, usize, usize, usize)>>),
 }
 
-#[pyclass(name = "MailboxStager")]
+enum KeepAliveState {
+    Open {
+        seen: HashSet<usize>,
+        objects: Vec<Py<PyAny>>,
+    },
+    Closed,
+    Leaked,
+}
+
+#[pyclass(name = "MailboxStager", frozen)]
 pub(crate) struct PyMailboxStager {
     inner: Arc<MailboxStager>,
-    close_succeeded: AtomicBool,
-    keep_alive: Mutex<(HashSet<usize>, Vec<Py<PyAny>>)>,
+    keep_alive: Mutex<KeepAliveState>,
 }
 
 impl PyMailboxStager {
     fn retain_objects(&self, objects: Vec<Py<PyAny>>) {
-        if self.inner.is_closed() {
+        if objects.is_empty() {
             return;
         }
-        let mut guard = self
-            .keep_alive
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.inner.is_closed() {
-            return;
-        }
-        for object in objects {
-            if guard.0.insert(object.as_ptr() as usize) {
-                guard.1.push(object);
+        let mut guard = self.keep_alive.lock();
+        match &mut *guard {
+            KeepAliveState::Open {
+                seen,
+                objects: retained,
+            } => {
+                for object in objects {
+                    if seen.insert(object.as_ptr() as usize) {
+                        retained.push(object);
+                    }
+                }
+            }
+            KeepAliveState::Closed => {
+                drop(guard);
+                drop(objects);
+            }
+            KeepAliveState::Leaked => {
+                drop(guard);
+                // Tier-1 leak-over-UAF: GPU sync already failed on this stager, so leak newly
+                // handed-off objects rather than freeing buffers the GPU may still read.
+                std::mem::forget(objects);
             }
         }
     }
 
-    fn release_keep_alive(&self) {
-        let dropped = {
-            let mut guard = self
-                .keep_alive
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.0.clear();
-            std::mem::take(&mut guard.1)
-        };
-        drop(dropped);
-    }
-
-    fn leak_keep_alive_on_synchronize_failure(&self) {
-        // Tier-1 leak-over-UAF: GPU sync failed, so retain stager + all retained GPU tensors.
-        std::mem::forget(Arc::clone(&self.inner));
-        let leaked = {
-            let mut guard = self
-                .keep_alive
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.0.clear();
-            std::mem::take(&mut guard.1)
-        };
-        std::mem::forget(leaked);
-    }
-
     fn finish_close(&self, result: Result<(), LoaderError>) -> PyResult<()> {
-        if result.is_ok() {
-            self.close_succeeded.store(true, Ordering::Release);
-            self.release_keep_alive();
+        let (transitioned_to_leaked, objects) = {
+            let mut guard = self.keep_alive.lock();
+            match (&*guard, &result) {
+                (KeepAliveState::Closed, Ok(())) | (KeepAliveState::Leaked, _) => {
+                    (false, Vec::new())
+                }
+                (_, Ok(())) => {
+                    let previous = std::mem::replace(&mut *guard, KeepAliveState::Closed);
+                    let objects = match previous {
+                        KeepAliveState::Open { objects, .. } => objects,
+                        KeepAliveState::Closed | KeepAliveState::Leaked => Vec::new(),
+                    };
+                    (false, objects)
+                }
+                (_, Err(_)) => {
+                    let previous = std::mem::replace(&mut *guard, KeepAliveState::Leaked);
+                    let objects = match previous {
+                        KeepAliveState::Open { objects, .. } => objects,
+                        KeepAliveState::Closed | KeepAliveState::Leaked => Vec::new(),
+                    };
+                    (true, objects)
+                }
+            }
+        };
+        if transitioned_to_leaked {
+            // Tier-1 leak-over-UAF: GPU sync failed, so leak stager + retained GPU tensors once.
+            std::mem::forget(Arc::clone(&self.inner));
+            std::mem::forget(objects);
         } else {
-            self.leak_keep_alive_on_synchronize_failure();
+            drop_python_objects_if_attached(objects);
         }
         result.map_err(to_python_error)
     }
@@ -86,7 +107,7 @@ impl PyMailboxStager {
 
 impl Drop for PyMailboxStager {
     fn drop(&mut self) {
-        if self.close_succeeded.load(Ordering::Acquire) {
+        if !matches!(*self.keep_alive.get_mut(), KeepAliveState::Open { .. }) {
             return;
         }
         let stager = Arc::clone(&self.inner);
@@ -136,8 +157,10 @@ impl PyMailboxStager {
             .map_err(to_python_error)?;
         Ok(Self {
             inner: Arc::new(inner),
-            close_succeeded: AtomicBool::new(false),
-            keep_alive: Mutex::new((HashSet::new(), Vec::new())),
+            keep_alive: Mutex::new(KeepAliveState::Open {
+                seen: HashSet::new(),
+                objects: Vec::new(),
+            }),
         })
     }
 

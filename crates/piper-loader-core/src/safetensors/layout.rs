@@ -45,7 +45,7 @@ impl SliceLayout {
     /// Construct a canonical `Gather` layout, dropping empty spans, coalescing
     /// adjacent spans, and collapsing uniform-stride or <=1-span results.
     #[must_use]
-    pub fn gather(fallback_offset: u64, spans: impl IntoIterator<Item = (u64, usize)>) -> Self {
+    pub fn gather(spans: impl IntoIterator<Item = (u64, usize)>) -> Self {
         let mut merged: Vec<(u64, usize)> = Vec::new();
         for (offset, size_bytes) in spans {
             if size_bytes == 0 {
@@ -61,9 +61,7 @@ impl SliceLayout {
             merged.push((offset, size_bytes));
         }
         match merged.as_slice() {
-            [] => Self::Contiguous {
-                offset: fallback_offset,
-            },
+            [] => Self::Contiguous { offset: 0 },
             &[(offset, _)] => Self::Contiguous { offset },
             &[(first_offset, chunk), (second_offset, _), ..] => {
                 if let Some(stride) = second_offset.checked_sub(first_offset)
@@ -131,7 +129,7 @@ pub(super) fn normalize_dim(dim: isize, ndim: usize) -> Result<usize> {
         .map_err(|_| LoaderError::InvalidArgument("tensor rank overflowed".into()))?;
     if dim < -ndim_signed || dim >= ndim_signed {
         return Err(LoaderError::InvalidArgument(format!(
-            "dimension out of range (expected to be in range of [-{ndim}, {}], but got {dim})",
+            "Dimension out of range (expected to be in range of [-{ndim}, {}], but got {dim})",
             ndim - 1
         )));
     }
@@ -242,7 +240,7 @@ pub(super) fn slice_single_layout_contiguous(
                 }
                 position = span_end;
             }
-            Ok(SliceLayout::gather(0, out))
+            Ok(SliceLayout::gather(out))
         }
     }
 }

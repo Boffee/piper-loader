@@ -1,21 +1,62 @@
 //! PyO3 bindings for `SafetensorsIndex`, `FileTensor`, and `FileTensorIdentity`.
 
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use piper_loader_core::{FileTensor, SafetensorsIndex, SliceLayout};
+use piper_loader_core::{FileSegment, FileTensor, SafetensorsIndex};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use crate::to_python_error;
+use crate::{slice_host_mut, to_python_error, validate_host_pointer_range};
 
-type FileIdentityTuple = (u64, u64, u64, i128);
-
+/// Zero-copy OS-identity key for `FileTensor` deduplication and tied-weight equivalence.
+///
+/// Compares OS file identity `(identity_high, identity_low, size_bytes, modified_nanoseconds)`
+/// plus `(layout, nbytes)` per segment while ignoring filesystem path spellings/symlinks.
 #[pyclass(name = "FileTensorIdentity", frozen, eq, hash)]
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub(crate) struct PyFileTensorIdentity {
-    entries: Vec<(FileIdentityTuple, SliceLayout, u64)>,
+    segments: Arc<[FileSegment]>,
+}
+
+impl PartialEq for PyFileTensorIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.segments, &other.segments) {
+            return true;
+        }
+        self.segments.len() == other.segments.len()
+            && self
+                .segments
+                .iter()
+                .zip(other.segments.iter())
+                .all(|(lhs, rhs)| {
+                    lhs.fingerprint.identity_high == rhs.fingerprint.identity_high
+                        && lhs.fingerprint.identity_low == rhs.fingerprint.identity_low
+                        && lhs.fingerprint.size_bytes == rhs.fingerprint.size_bytes
+                        && lhs.fingerprint.modified_nanoseconds
+                            == rhs.fingerprint.modified_nanoseconds
+                        && lhs.nbytes == rhs.nbytes
+                        && lhs.layout == rhs.layout
+                })
+    }
+}
+
+impl Eq for PyFileTensorIdentity {}
+
+impl Hash for PyFileTensorIdentity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.segments.len().hash(state);
+        for segment in self.segments.iter() {
+            segment.fingerprint.identity_high.hash(state);
+            segment.fingerprint.identity_low.hash(state);
+            segment.fingerprint.size_bytes.hash(state);
+            segment.fingerprint.modified_nanoseconds.hash(state);
+            segment.layout.hash(state);
+            segment.nbytes.hash(state);
+        }
+    }
 }
 
 #[pyclass(name = "FileTensor", frozen, eq, hash)]
@@ -61,32 +102,15 @@ impl PyFileTensor {
         self.inner.shape.len()
     }
 
-    #[getter]
-    fn num_elements(&self) -> usize {
+    fn numel(&self) -> usize {
         self.inner.numel()
     }
 
-    /// Canonical segment-level identity for deduplicating file tensors across indices/files.
+    /// Canonical segment-level OS identity for tied-weight/meta-cache equivalence.
     #[getter]
     fn identity(&self) -> PyFileTensorIdentity {
         PyFileTensorIdentity {
-            entries: self
-                .inner
-                .segments
-                .iter()
-                .map(|segment| {
-                    (
-                        (
-                            segment.fingerprint.identity_high,
-                            segment.fingerprint.identity_low,
-                            segment.fingerprint.size_bytes,
-                            segment.fingerprint.modified_nanoseconds,
-                        ),
-                        segment.layout.clone(),
-                        segment.nbytes,
-                    )
-                })
-                .collect(),
+            segments: Arc::clone(&self.inner.segments),
         }
     }
 
@@ -99,17 +123,46 @@ impl PyFileTensor {
             .map_err(to_python_error)
     }
 
+    #[staticmethod]
+    #[pyo3(signature = (tensors, dim = 0))]
+    fn stack(tensors: Vec<PyRef<'_, PyFileTensor>>, dim: isize) -> PyResult<Self> {
+        let refs: Vec<&FileTensor> = tensors.iter().map(|tensor| &tensor.inner).collect();
+        FileTensor::stack(&refs, dim)
+            .map(|inner| Self { inner })
+            .map_err(to_python_error)
+    }
+
     #[pyo3(signature = (max_bytes = None))]
     fn read_bytes<'py>(
         &self,
         py: Python<'py>,
         max_bytes: Option<u64>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let slice = self.inner.clone();
+        let tensor = self.inner.clone();
         let data = py
-            .detach(move || slice.read_bytes_limited(max_bytes))
+            .detach(move || tensor.read_bytes_limited(max_bytes))
             .map_err(to_python_error)?;
         Ok(PyBytes::new(py, &data))
+    }
+
+    #[pyo3(signature = (pointer, size_bytes, max_bytes = None))]
+    fn read_into_pointer(
+        &self,
+        py: Python<'_>,
+        pointer: usize,
+        size_bytes: usize,
+        max_bytes: Option<u64>,
+    ) -> PyResult<()> {
+        validate_host_pointer_range(pointer, size_bytes)?;
+        let tensor = self.inner.clone();
+        py.detach(move || {
+            // SAFETY: `validate_host_pointer_range` checked non-null, non-wrapping, `<= isize::MAX`;
+            // caller passes an initialized, exclusively writable contiguous CPU buffer kept alive
+            // across this synchronous call.
+            let destination = unsafe { slice_host_mut(pointer, size_bytes) };
+            tensor.read_into(destination, max_bytes)
+        })
+        .map_err(to_python_error)
     }
 
     fn reshape(&self, shape: Vec<isize>) -> PyResult<Self> {
@@ -130,6 +183,14 @@ impl PyFileTensor {
     fn split(&self, sizes: Vec<usize>, dim: isize) -> PyResult<Vec<Self>> {
         self.inner
             .split(&sizes, dim)
+            .map(|parts| parts.into_iter().map(|inner| Self { inner }).collect())
+            .map_err(to_python_error)
+    }
+
+    #[pyo3(signature = (dim = 0))]
+    fn unbind(&self, dim: isize) -> PyResult<Vec<Self>> {
+        self.inner
+            .unbind(dim)
             .map(|parts| parts.into_iter().map(|inner| Self { inner }).collect())
             .map_err(to_python_error)
     }
@@ -168,9 +229,9 @@ impl PyFileTensor {
     }
 }
 
-#[pyclass(name = "SafetensorsIndex")]
+#[pyclass(name = "SafetensorsIndex", frozen)]
 pub(crate) struct PySafetensorsIndex {
-    inner: Arc<SafetensorsIndex>,
+    inner: SafetensorsIndex,
 }
 
 #[pymethods]
@@ -182,17 +243,29 @@ impl PySafetensorsIndex {
         let inner = py
             .detach(move || SafetensorsIndex::open(owned_path, allow_external_symlinks))
             .map_err(to_python_error)?;
-        Ok(Self {
-            inner: Arc::new(inner),
-        })
+        Ok(Self { inner })
     }
 
     fn __len__(&self) -> usize {
         self.inner.len()
     }
 
-    fn collect_keys(&self) -> Vec<String> {
+    fn keys(&self) -> Vec<String> {
         self.inner.keys().map(str::to_owned).collect()
+    }
+
+    fn collect_entries(&self) -> Vec<(String, PyFileTensor)> {
+        self.inner
+            .iter()
+            .map(|(name, tensor)| {
+                (
+                    name.to_owned(),
+                    PyFileTensor {
+                        inner: tensor.clone(),
+                    },
+                )
+            })
+            .collect()
     }
 
     #[getter]

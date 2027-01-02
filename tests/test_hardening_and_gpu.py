@@ -602,43 +602,59 @@ def test_quantized_weight_spec_active_type_and_inference_mode_probe() -> None:
     assert reg.vram_bytes == 32
 
 
-def test_copy_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
-    from piper_loader._safetensors import _copy_bytes_to_cpu_tensor as bytes_to_cpu_tensor
-    from piper_loader._staging import MailboxHandle
+def test_read_cpu_copy_host_bytes_and_pointer_bounds(tmp_path: Path) -> None:
+    from piper_loader import _core
     from piper_loader.host_store import copy_tensor_bytes as tensor_to_bytes
 
-    for dtype, shape in (
-        (torch.uint8, (0,)),
-        (torch.bfloat16, (4, 8)),
-        (torch.float32, (3, 5)),
-        (torch.int64, (2, 2)),
-    ):
-        src = (
-            torch.empty(shape, dtype=dtype)
-            if 0 in shape
-            else torch.arange(int(torch.tensor(shape).prod().item())).to(dtype).reshape(shape)
-        )
-        raw = tensor_to_bytes(src)
-        with torch.inference_mode():
-            out = bytes_to_cpu_tensor(raw, dtype=dtype, shape=shape)
-        assert not out.is_inference()
-        assert out.dtype == dtype and tuple(out.shape) == shape
-        assert torch.equal(out, src)
+    cases = [
+        ("empty", torch.empty((0,), dtype=torch.uint8)),
+        ("bf16", torch.arange(32).to(torch.bfloat16).reshape(4, 8)),
+        ("f32", torch.arange(15).to(torch.float32).reshape(3, 5)),
+        ("i64", torch.arange(4).to(torch.int64).reshape(2, 2)),
+    ]
+    ckpt = tmp_path / "read_cpu_dtypes.safetensors"
+    save_file(dict(cases), ckpt)
+    idx = SafetensorsIndex.open(ckpt)
 
-    with pytest.raises(ValueError, match="does not match"):
-        bytes_to_cpu_tensor(b"\x00\x01", dtype=torch.float32, shape=(1,))
-    with pytest.raises(TypeError, match="expects bytes"):
-        bytes_to_cpu_tensor("abcd", dtype=torch.uint8, shape=(4,))  # type: ignore[arg-type]
+    for name, src in cases:
+        with torch.inference_mode():
+            out = idx[name].read_cpu()
+        assert not out.is_inference()
+        assert out.dtype == src.dtype and tuple(out.shape) == tuple(src.shape)
+        assert torch.equal(out, src)
+        assert len(tensor_to_bytes(src)) == src.nbytes
+
+    sliced = torch.arange(16, dtype=torch.int32)[4:10]
+    assert len(tensor_to_bytes(sliced)) == sliced.nbytes
+    with pytest.raises(ValueError, match="non-null"):
+        _core.copy_host_bytes(0, 16)
+    with pytest.raises(ValueError, match="isize::MAX"):
+        _core.copy_host_bytes(4096, 1 << 63)
+
+    f32_ft = idx["f32"]
+    with pytest.raises(ValueError, match="non-null"):
+        f32_ft._raw.read_into_pointer(0, f32_ft.nbytes)
+    with pytest.raises(ValueError, match="isize::MAX"):
+        f32_ft._raw.read_into_pointer(4096, 1 << 63)
+    short_buf = torch.zeros((4,), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="destination byte length"):
+        f32_ft._raw.read_into_pointer(int(short_buf.data_ptr()), int(short_buf.nbytes))
+
+
+def test_host_store_validation_fake_stats_and_mailbox_close_leak_over_uaf() -> None:
+    from piper_loader._staging import MailboxHandle
 
     rt, host = _fake_stack()
-    # _read_cpu_tensor rejects short/oversized weights instead of returning zero-padded tails.
     wid_empty = host._register(torch.empty((0,), dtype=torch.uint8))
     wid_short = host._register(torch.arange(4, dtype=torch.uint8))
     with pytest.raises(ValueError, match="does not match"):
         host._read_cpu_tensor(wid_empty, dtype=torch.float32, shape=(1,))
     with pytest.raises(ValueError, match="does not match"):
         host._read_cpu_tensor(wid_short, dtype=torch.float32, shape=(2,))
-    # Fake runtime rejects CUDA device specs to prevent CPU copy onto VRAM pointers.
+    with pytest.raises(ValueError, match="non-null"):
+        host._raw.register_packed_record(64, [], [(0, 0, 16)])
+    with pytest.raises(ValueError, match="isize::MAX"):
+        host._raw.register_packed_record(64, [], [(0, 4096, 1 << 63)])
     with pytest.raises(ValueError, match="fake runtime"):
         host._transfer_batch_to_gpu([], [], stream=1, device="cuda:0")
     with pytest.raises(ValueError, match="fake runtime"):
@@ -647,7 +663,10 @@ def test_copy_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
     with pytest.raises(ValueError, match="fake HostStore"):
         ModelLoader(m, {"weight": torch.zeros(4, 4)}, store=host, device="cuda:0")
 
-    # MailboxHandle.close() enforces leak-over-UAF on synchronize_device failure and marks closed.
+    fake_stats = rt._get_fake_stats()
+    for required_key in ("event_queries", "host_register_calls", "host_unregister_calls"):
+        assert required_key in fake_stats
+
     mb = MailboxHandle(
         host.runtime,
         torch.device("cpu"),
@@ -666,6 +685,92 @@ def test_copy_bytes_to_cpu_tensor_and_mailbox_close_leak_over_uaf() -> None:
         rt._raw.set_fake_fail_device_synchronize(False)
     mb.close()
     assert not mb.is_open
+
+
+def test_fused_transfer_entry_guard_drain_and_multistream_clear() -> None:
+    import gc
+    import weakref
+
+    rt, host = _fake_stack()
+    _, other_host = _fake_stack()
+    src = torch.arange(16, dtype=torch.float32)
+    wid = host._register(src)
+
+    other_guard = other_host._create_guard(torch.device("cpu"))
+    dst = torch.empty_like(src)
+    with pytest.raises(ValueError, match="does not belong"):
+        host._transfer_batch_to_gpu([wid], [int(dst.data_ptr())], stream=1, guard=other_guard)
+    with pytest.raises(ValueError, match="requires a guard"):
+        host._transfer_batch_to_gpu([wid], [int(dst.data_ptr())], stream=1, keep_alive=(dst,))
+
+    guard = host._create_guard(torch.device("cpu"))
+    queries_before = rt._get_fake_stats()["event_queries"]
+    ticket_sync = host._transfer_batch_to_gpu(
+        [wid], [int(dst.data_ptr())], stream=1, guard=guard, keep_alive=(dst,), synchronize=True
+    )
+    assert ticket_sync == 0
+    assert torch.equal(dst, src)
+    assert not guard.has_pending_tickets()
+    assert rt._get_fake_stats()["event_queries"] > queries_before
+
+    class _Holder:
+        pass
+
+    # Fused async transfer atomically retains keep_alive until drain_tickets() completes.
+    holder_fused = _Holder()
+    ref_fused = weakref.ref(holder_fused)
+    dst_fused = torch.empty_like(src)
+    tk_fused = host._transfer_batch_to_gpu(
+        [wid], [int(dst_fused.data_ptr())], stream=10, guard=guard, keep_alive=(holder_fused, dst_fused)
+    )
+    assert tk_fused > 0 and guard.has_pending_tickets()
+    del holder_fused
+    gc.collect()
+    assert ref_fused() is not None
+    guard.drain_tickets()
+    gc.collect()
+    assert not guard.has_pending_tickets() and ref_fused() is None
+    assert torch.equal(dst_fused, src)
+
+    # Multi-stream clear_ticket frees completed stream 10 immediately while stream 20 stays pending.
+    holder_a, holder_b = _Holder(), _Holder()
+    ref_a, ref_b = weakref.ref(holder_a), weakref.ref(holder_b)
+    guard.record_ticket(10, tk_fused + 100, (holder_a,))
+    guard.record_ticket(20, tk_fused + 101, (holder_b,))
+    del holder_a, holder_b
+    gc.collect()
+    assert ref_a() is not None and ref_b() is not None
+    guard.clear_ticket(10, tk_fused + 100)
+    gc.collect()
+    assert ref_a() is None and ref_b() is not None and guard.has_pending_tickets()
+    guard.clear_ticket(20, tk_fused + 101)
+    gc.collect()
+    assert ref_b() is None and not guard.has_pending_tickets()
+
+
+def test_row_store_gather_packed_i64_rejects_overlap_and_misaligned_indices(tmp_path: Path) -> None:
+    from piper_loader import _core
+
+    table = torch.arange(32, dtype=torch.int64).reshape(8, 4)
+    ckpt = tmp_path / "row_overlap.safetensors"
+    save_file({"t": table}, ckpt)
+    ft = SafetensorsIndex.open(ckpt)["t"]
+    rs = _core.RowStore([[ft._raw]], False, 0)
+    try:
+        buf = torch.tensor([0, 2, 0, 0, 0, 0, 0, 0], dtype=torch.int64)
+        ptr = int(buf.data_ptr())
+        with pytest.raises(ValueError, match="overlap"):
+            rs.gather_packed_i64(0, ptr, 2, ptr, int(buf.nbytes), [0])
+        with pytest.raises(ValueError, match="overlap"):
+            rs.gather_packed_i64(0, ptr, 2, ptr + 8, 64, [0])
+        with pytest.raises(ValueError, match="8-byte aligned"):
+            rs.gather_packed_i64(0, ptr + 1, 2, ptr + 64, 64, [0])
+        ids_ok = torch.tensor([3, 1], dtype=torch.int64)
+        out_ok = torch.zeros((2, 4), dtype=torch.int64)
+        rs.gather_packed_i64(0, int(ids_ok.data_ptr()), 2, int(out_ok.data_ptr()), int(out_ok.nbytes), [0])
+        assert torch.equal(out_ok, table[ids_ok])
+    finally:
+        rs.close()
 
 
 @GPU
