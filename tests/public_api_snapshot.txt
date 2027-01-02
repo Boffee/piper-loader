@@ -86,12 +86,12 @@ class HostStoreStats:
   field pinned_used_bytes: int
   field promotions: int
 class MappedHostBuffer:
-  attr host_pointer: getset_descriptor
-  attr is_closed: getset_descriptor
-  attr size_bytes: getset_descriptor
-  def close(self, /)
-  def get_device_pointer(self, /, device_id)
-  def zero(self, /)
+  def close(self) -> None
+  def get_device_pointer(self, device_id: int) -> int
+  def zero(self) -> None
+  property host_pointer -> int
+  property is_closed -> bool
+  property size_bytes -> int
 class ModelLoader[M: Module = Module]:
   def __enter__(self) -> Self
   def __exit__(self, exception_type: type[BaseException] | None, exception: BaseException | None, traceback: TracebackType | None) -> None

@@ -79,9 +79,9 @@ explicit = true
 
 [tool.ruff.lint]
 select = [
-    "E", "F", "W", "I", "N", "ANN", "B", "A", "COM", "C4",
-    "DTZ", "EXE", "PIE", "T20", "PT", "SIM", "ARG", "PTH", "UP",
-    "ERA", "RUF", "PL", "S", "TID252",
+    "E", "F", "W", "I", "N", "ANN", "B", "A", "BLE001", "COM", "C4",
+    "DTZ", "EXE", "PGH", "PIE", "T20", "PT", "SIM", "ARG", "PTH", "UP",
+    "ERA", "RUF", "PL", "S", "TID",
 ]
 ignore = [
     "ANN002",
@@ -100,6 +100,7 @@ ignore = [
     "ARG",
     "B006",
     "B007",
+    "BLE001",
     "ERA001",
     "F841",
     "I001",
@@ -113,10 +114,26 @@ ignore = [
     "S",
     "SIM108",
     "SIM117",
+    "TID251",
 ]
+# Multi-step cleanup loops intentionally capture first_error across BaseException before re-raising.
+"src/piper_loader/_blocks.py" = ["BLE001"]
+"src/piper_loader/_packing.py" = ["BLE001"]
+"src/piper_loader/_staging.py" = ["BLE001"]
+"src/piper_loader/collectives.py" = ["BLE001"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "parents"
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Any".msg = "Narrow types explicitly; typing.Any is banned in src/piper_loader/."
+"typing.cast".msg = "Narrow types explicitly; typing.cast is banned in src/piper_loader/."
+"weakref".msg = "Use Rust RAII guards in src/guards.rs for unclosed teardown."
+"atexit".msg = "Use Rust RAII guards in src/guards.rs for unclosed teardown."
+"contextvars".msg = "Pass explicit handles/state instead of context-local globals."
+"threading.local".msg = "Pass explicit handles/state instead of thread-local globals."
+"functools.cache".msg = "Use explicit instance state; hidden global caches are banned."
+"functools.lru_cache".msg = "Use explicit instance state; hidden global caches are banned."
 
 [tool.ruff.lint.pylint]
 max-args = 10

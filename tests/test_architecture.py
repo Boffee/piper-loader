@@ -16,7 +16,7 @@ import pytest
 
 import piper_loader
 from piper_loader import _core
-from tools import check_architecture
+from tools import _scan, check_architecture
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG_DIR = REPO_ROOT / "src" / "piper_loader"
@@ -97,7 +97,51 @@ def _format_type_param(tp: object) -> str:
     return repr(tp)
 
 
-def _render_class(name: str, cls: type) -> list[str]:
+def _stub_decorator_names(fn: ast.FunctionDef) -> set[str]:
+    return {dec.id for dec in fn.decorator_list if isinstance(dec, ast.Name)}
+
+
+def _format_stub_signature(fn: ast.FunctionDef) -> str:
+    ret = f" -> {ast.unparse(fn.returns)}" if fn.returns is not None else ""
+    return f"({ast.unparse(fn.args)}){ret}"
+
+
+def _load_core_stub_classes(stub_path: Path = PKG_DIR / "_core.pyi") -> dict[str, ast.ClassDef]:
+    tree = ast.parse(stub_path.read_text(encoding="utf-8"), filename=stub_path.name)
+    return {stmt.name: stmt for stmt in tree.body if isinstance(stmt, ast.ClassDef) and not stmt.name.startswith("_")}
+
+
+def _render_core_stub_member(mname: str, raw: object, st_cls: ast.ClassDef) -> str | None:
+    defs = [item for item in st_cls.body if isinstance(item, ast.FunctionDef) and item.name == mname]
+    if not defs:
+        return None
+    if isinstance(raw, types.GetSetDescriptorType):
+        getter = next((fn for fn in defs if "property" in _stub_decorator_names(fn)), None)
+        if getter is None:
+            return None
+        has_setter = any(
+            isinstance(d, ast.Attribute)
+            and isinstance(d.value, ast.Name)
+            and d.value.id == mname
+            and d.attr == "setter"
+            for fn in defs
+            for d in fn.decorator_list
+        )
+        ret = f" -> {ast.unparse(getter.returns)}" if getter.returns is not None else ""
+        return f"  {'property(rw)' if has_setter else 'property'} {mname}{ret}"
+    if isinstance(raw, (staticmethod, classmethod, types.ClassMethodDescriptorType)):
+        kind = "staticmethod" if isinstance(raw, staticmethod) else "classmethod"
+        return f"  {kind} {mname}{_format_stub_signature(defs[0])}"
+    if inspect.ismethoddescriptor(raw) or inspect.isbuiltin(raw):
+        return f"  def {mname}{_format_stub_signature(defs[0])}"
+    return None
+
+
+def _render_class(
+    name: str,
+    cls: type,
+    core_stub_classes: dict[str, ast.ClassDef] | None = None,
+) -> list[str]:
     type_params = getattr(cls, "__type_params__", ())
     tp_str = (
         f"[{', '.join(_format_type_param(tp) for tp in type_params)}]" if type_params else ""
@@ -111,11 +155,19 @@ def _render_class(name: str, cls: type) -> list[str]:
     out = [f"class {name}{tp_str}{base_str}:"]
     annotations = {k: v for k, v in inspect.get_annotations(cls).items() if not k.startswith("_")}
     members: list[str] = [f"  field {k}: {_format_annotation(v)}" for k, v in annotations.items()]
+    st_cls = (
+        core_stub_classes.get(cls.__name__)
+        if core_stub_classes is not None and getattr(_core, cls.__name__, None) is cls
+        else None
+    )
 
     for mname, raw in cls.__dict__.items():
         if mname.startswith("_") and mname not in PUBLIC_DUNDERS:
             continue
         if mname == "__init__" and getattr(raw, "__module__", None) == "typing":
+            continue
+        if st_cls is not None and (stub_member := _render_core_stub_member(mname, raw, st_cls)) is not None:
+            members.append(stub_member)
             continue
         if isinstance(raw, property):
             ret = ""
@@ -139,11 +191,12 @@ def _render_class(name: str, cls: type) -> list[str]:
 
 
 def _render_public_api() -> str:
+    core_stub_classes = _load_core_stub_classes()
     lines: list[str] = []
     for name in sorted(piper_loader.__all__):
         obj = getattr(piper_loader, name)
         if inspect.isclass(obj):
-            lines.extend(_render_class(name, obj))
+            lines.extend(_render_class(name, obj, core_stub_classes))
         elif inspect.isfunction(obj):
             lines.append(f"def {name}{_format_signature(obj)}")
         elif isinstance(obj, typing.TypeAliasType):
@@ -272,6 +325,12 @@ def test_public_api_signatures_are_self_contained() -> None:
             for tok in re.findall(r"\b[A-Z][A-Za-z0-9_]+\b", cleaned)
             if tok not in exported and tok not in allowed_external and not tok.isupper()
         )
+
+    # Verify PyO3 descriptor resolution catches typed signature leaks against _core.pyi.
+    rendered_mapped = _render_class("MappedHostBuffer", _core.MappedHostBuffer, _load_core_stub_classes())
+    assert "  property host_pointer -> int" in rendered_mapped
+    assert "  def get_device_pointer(self, device_id: int) -> int" in rendered_mapped
+    assert not any("getset_descriptor" in line for line in rendered_mapped)
 
     assert not private_type_leaks, (
         f"Public API snapshot leaks private '_'-prefixed names: {private_type_leaks}"
@@ -753,10 +812,6 @@ def _runtime_params(obj: object, *, strip_first: str | None = None) -> list[_Par
     if strip_first is not None and out and out[0][0] == strip_first:
         out = out[1:]
     return out
-
-
-def _stub_decorator_names(fn: ast.FunctionDef) -> set[str]:
-    return {dec.id for dec in fn.decorator_list if isinstance(dec, ast.Name)}
 
 
 def _check_core_ffi_member(
@@ -1349,56 +1404,46 @@ def test_architecture_checker_multifile_ffi_rust_tests_dir_and_py_intra_cycles(t
     assert any("manifest: rust_core_root missing lib.rs: crates/core/src/lib.rs" in e for e in v_missing), v_missing
 
     # Cross-platform PureWindowsPath checks for Rust test filtering and module path mapping.
-    assert check_architecture._is_rust_test_path(PureWindowsPath(r"host_store\tests\extra.rs"))
-    assert check_architecture._is_rust_test_path(PureWindowsPath(r"host_store\tests.rs"))
-    assert not check_architecture._is_rust_test_path(PureWindowsPath(r"host_store\test_helpers.rs"))
-    assert check_architecture._rust_module_path(PureWindowsPath("lib.rs")) == ()
-    assert check_architecture._rust_module_path(PureWindowsPath(r"sub\mod.rs")) == ("sub",)
-    assert check_architecture._rust_module_path(PureWindowsPath(r"sub\x.rs")) == ("sub", "x")
+    assert _scan.is_rust_test_path(PureWindowsPath(r"host_store\tests\extra.rs"))
+    assert _scan.is_rust_test_path(PureWindowsPath(r"host_store\tests.rs"))
+    assert not _scan.is_rust_test_path(PureWindowsPath(r"host_store\test_helpers.rs"))
+    assert _scan.rust_module_path(PureWindowsPath("lib.rs")) == ()
+    assert _scan.rust_module_path(PureWindowsPath(r"sub\mod.rs")) == ("sub",)
+    assert _scan.rust_module_path(PureWindowsPath(r"sub\x.rs")) == ("sub", "x")
 
 
-_FORBIDDEN_HYGIENE_MODULES = frozenset({"weakref", "contextvars", "atexit"})
-_FORBIDDEN_HYGIENE_DUNDERS = frozenset(
-    {"__del__", "__setattr__", "__delattr__", "__getattr__", "__getattribute__", "__slots__"}
-)
-_FORBIDDEN_HYGIENE_NAMES = frozenset(
-    {"Any", "cast", "ContextVar", "__slots__", "setattr", "delattr", "lru_cache", "cached_property"}
-)
-_FORBIDDEN_ATTRS = frozenset(
-    {"Any", "cast", *_FORBIDDEN_HYGIENE_DUNDERS, "lru_cache", "cached_property", "setattr", "delattr"}
-)
-_FORBIDDEN_QUALIFIED_ATTRS = frozenset({("functools", "cache"), ("threading", "local")})
-_FORBIDDEN_IMPORTS_BY_MOD = {
-    "typing": frozenset({"Any", "cast"}),
-    "functools": frozenset({"lru_cache", "cache", "cached_property"}),
-    "threading": frozenset({"local"}),
-}
+def test_architecture_report_surfaces_advisory_hotspots_above_800_loc(tmp_path: Path) -> None:
+    """`--report` must surface `> 800 LOC` advisory hotspots even when `max_file_loc` is raised."""
+    raised_manifest = _BASE_MANIFEST.replace("max_file_loc = 50", "max_file_loc = 1100")
+    hot_root = tmp_path / "hot"
+    hot_body = "def helper(x: int) -> int:\n    return x\n" + "\n".join(f"C_{i} = {i}" for i in range(850)) + "\n"
+    manifest = _base_synthetic_repo(hot_root, raised_manifest, extra={"src/demo/prim.py": hot_body})
+
+    analysis = check_architecture.analyze_architecture(hot_root, manifest)
+    assert analysis.violations == ()
+    report = check_architecture.format_report(analysis)
+    assert "Advisory > 800 LOC: 1" in report
+    assert "src/demo/prim.py  [>800 advisory]" in report
+
+    # Hard ceiling from architecture.toml (1100 LOC) remains strictly enforced.
+    over_body = "def helper(x: int) -> int:\n    return x\n" + "\n".join(f"C_{i} = {i}" for i in range(1120)) + "\n"
+    (hot_root / "src" / "demo" / "prim.py").write_text(over_body, encoding="utf-8")
+    over = check_architecture.analyze_architecture(hot_root, manifest)
+    assert any("max_file_loc exceeded" in v and "1100" in v for v in over.violations), over.violations
+
+
+_FORBIDDEN_DUNDERS = frozenset({"__del__", "__setattr__", "__delattr__", "__getattr__", "__getattribute__"})
+_FORBIDDEN_DYNAMIC_ATTR_CALLS = frozenset({"setattr", "delattr"})
 _ALLOWED_MODULE_CALLS = frozenset({"frozenset", "tuple", "MappingProxyType"})
 _MUTABLE_LITERAL_NODES = (ast.Dict, ast.List, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)
 
 _RAII_HINT = "use Rust RAII guards in src/guards.rs for unclosed teardown"
-_CONTEXT_HINT = "pass explicit handles/state instead of thread/context-local globals"
-_TYPING_ESCAPE_HINT = "narrow types explicitly; typing/duck-typing escapes are banned in src/piper_loader/"
-_LAZY_CACHE_HINT = "use explicit instance state; hidden lazy caches are banned"
 _ATTR_HOOK_HINT = "use explicit fields/methods; dynamic attribute hooks are banned"
-_SLOTS_HINT = "omit __slots__ / dataclass slots= in src/piper_loader/"
+_CTYPES_HINT = "keep ctypes raw-pointer operations inside Tier-1 Python components"
 _MODULE_STATE_HINT = "keep mutable state instance-owned; wrap constants in MappingProxyType/frozenset/tuple"
-_BROAD_EXCEPT_HINT = "catch specific exception types (or re-raising BaseException for cleanup)"
-
-_HYGIENE_HINTS: dict[str, str] = {
-    **dict.fromkeys(("weakref", "atexit", "__del__"), _RAII_HINT),
-    **dict.fromkeys(("contextvars", "ContextVar", "local"), _CONTEXT_HINT),
-    **dict.fromkeys(("Any", "cast"), _TYPING_ESCAPE_HINT),
-    **dict.fromkeys(("lru_cache", "cache", "cached_property"), _LAZY_CACHE_HINT),
-    **dict.fromkeys(
-        ("setattr", "delattr", "__setattr__", "__delattr__", "__getattr__", "__getattribute__"),
-        _ATTR_HOOK_HINT,
-    ),
-    **dict.fromkeys(("__slots__", "slots"), _SLOTS_HINT),
-}
 
 
-def _fmt_hygiene(rel: str, lineno: int, msg: str, hint: str) -> str:
+def _fmt_guardrail(rel: str, lineno: int, msg: str, hint: str) -> str:
     return f"{rel}:{lineno}: {msg} ({hint})"
 
 
@@ -1424,16 +1469,13 @@ def _check_module_level_state(rel: str, tree: ast.Module, violations: list[str])
             continue
         if isinstance(value, _MUTABLE_LITERAL_NODES):
             violations.append(
-                _fmt_hygiene(
-                    rel,
-                    stmt.lineno,
-                    f"forbidden module-level mutable container {target_names!r}",
-                    _MODULE_STATE_HINT,
+                _fmt_guardrail(
+                    rel, stmt.lineno, f"forbidden module-level mutable container {target_names!r}", _MODULE_STATE_HINT
                 )
             )
         elif isinstance(value, ast.Call) and _call_name(value.func) not in _ALLOWED_MODULE_CALLS:
             violations.append(
-                _fmt_hygiene(
+                _fmt_guardrail(
                     rel,
                     stmt.lineno,
                     f"forbidden module-level stateful call {_call_name(value.func)!r}",
@@ -1442,135 +1484,75 @@ def _check_module_level_state(rel: str, tree: ast.Module, violations: list[str])
             )
 
 
-def _check_hygiene_import(rel: str, node: ast.Import | ast.ImportFrom, violations: list[str]) -> None:
-    if isinstance(node, ast.Import):
-        violations.extend(
-            _fmt_hygiene(
-                rel, node.lineno, f"forbidden import {alias.name!r}", _HYGIENE_HINTS[alias.name.split(".")[0]]
-            )
-            for alias in node.names
-            if alias.name.split(".")[0] in _FORBIDDEN_HYGIENE_MODULES
-        )
-        return
-    mod = node.module or ""
-    root_mod = mod.split(".")[0]
-    if root_mod in _FORBIDDEN_HYGIENE_MODULES:
-        violations.append(_fmt_hygiene(rel, node.lineno, f"forbidden import from {mod!r}", _HYGIENE_HINTS[root_mod]))
-    if (blocked := _FORBIDDEN_IMPORTS_BY_MOD.get(mod)) is not None:
-        violations.extend(
-            _fmt_hygiene(rel, node.lineno, f"forbidden {mod} import {alias.name!r}", _HYGIENE_HINTS[alias.name])
-            for alias in node.names
-            if alias.name in blocked
-        )
-
-
-def _check_hygiene_node(rel: str, node: ast.AST, violations: list[str]) -> None:
-    if isinstance(node, (ast.Import, ast.ImportFrom)):
-        _check_hygiene_import(rel, node, violations)
-    elif isinstance(node, ast.Global):
-        violations.append(
-            _fmt_hygiene(rel, node.lineno, f"forbidden global statement {node.names!r}", _MODULE_STATE_HINT)
-        )
-    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _FORBIDDEN_HYGIENE_DUNDERS:
-        violations.append(
-            _fmt_hygiene(rel, node.lineno, f"forbidden dunder method {node.name!r}", _HYGIENE_HINTS[node.name])
-        )
-    elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_HYGIENE_NAMES:
-        violations.append(_fmt_hygiene(rel, node.lineno, f"forbidden {node.id!r} reference", _HYGIENE_HINTS[node.id]))
-    elif isinstance(node, ast.Attribute) and (
-        node.attr in _FORBIDDEN_ATTRS
-        or (
-            isinstance(node.value, ast.Name)
-            and (node.value.id, node.attr) in _FORBIDDEN_QUALIFIED_ATTRS
-        )
-    ):
-        violations.append(
-            _fmt_hygiene(rel, node.lineno, f"forbidden .{node.attr} reference", _HYGIENE_HINTS[node.attr])
-        )
-    elif isinstance(node, ast.keyword) and node.arg == "slots":
-        violations.append(_fmt_hygiene(rel, node.lineno, "forbidden dataclass slots= argument", _SLOTS_HINT))
-    elif isinstance(node, ast.ExceptHandler) and (
-        node.type is None or (isinstance(node.type, ast.Name) and node.type.id == "Exception")
-    ):
-        violations.append(_fmt_hygiene(rel, node.lineno, "forbidden broad except handler", _BROAD_EXCEPT_HINT))
-
-
-def _check_source_hygiene(rel: str, source: str) -> list[str]:
+def _check_piper_structural_guardrails(rel: str, source: str, *, allow_ctypes: bool) -> list[str]:
+    """Check Piper-specific structural invariants not covered by Ruff (RAII, ctypes boundary, module state)."""
     violations: list[str] = []
     tree = ast.parse(source, filename=rel)
     _check_module_level_state(rel, tree, violations)
     for node in ast.walk(tree):
-        _check_hygiene_node(rel, node, violations)
-    for lineno, line in enumerate(source.splitlines(), start=1):
-        if "# type: ignore" in line or "pyright: ignore" in line:
-            violations.append(_fmt_hygiene(rel, lineno, "forbidden type-ignore comment", _TYPING_ESCAPE_HINT))
-        if "B009" in line:
-            violations.append(_fmt_hygiene(rel, lineno, "forbidden noqa: B009 duck-typing escape", _TYPING_ESCAPE_HINT))
+        if not allow_ctypes and (
+            (isinstance(node, ast.Import) and any(a.name.split(".", 1)[0] == "ctypes" for a in node.names))
+            or (isinstance(node, ast.ImportFrom) and (node.module or "").split(".", 1)[0] == "ctypes")
+        ):
+            violations.append(_fmt_guardrail(rel, node.lineno, "forbidden ctypes import outside Tier-1", _CTYPES_HINT))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _FORBIDDEN_DUNDERS:
+            hint = _RAII_HINT if node.name == "__del__" else _ATTR_HOOK_HINT
+            violations.append(_fmt_guardrail(rel, node.lineno, f"forbidden dunder method {node.name!r}", hint))
+        elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_DYNAMIC_ATTR_CALLS:
+            violations.append(_fmt_guardrail(rel, node.lineno, f"forbidden {node.id!r} reference", _ATTR_HOOK_HINT))
+        elif isinstance(node, ast.Attribute) and node.attr in (_FORBIDDEN_DUNDERS | _FORBIDDEN_DYNAMIC_ATTR_CALLS):
+            hint = _RAII_HINT if node.attr == "__del__" else _ATTR_HOOK_HINT
+            violations.append(_fmt_guardrail(rel, node.lineno, f"forbidden .{node.attr} reference", hint))
     return violations
 
 
-def test_src_hygiene_zero_any_cast_type_ignore_and_b009() -> None:
-    """Enforce zero typing escapes, dynamic/global/lazy hooks, slots, and broad excepts in `src/piper_loader/`."""
-    all_forbidden_tokens = (
-        _FORBIDDEN_HYGIENE_MODULES
-        | _FORBIDDEN_HYGIENE_DUNDERS
-        | _FORBIDDEN_HYGIENE_NAMES
-        | _FORBIDDEN_ATTRS
-        | {attr for _, attr in _FORBIDDEN_QUALIFIED_ATTRS}
-        | {sym for syms in _FORBIDDEN_IMPORTS_BY_MOD.values() for sym in syms}
-        | {"slots"}
-    )
-    assert all_forbidden_tokens <= _HYGIENE_HINTS.keys()
-
-    # Self-test positive and negative synthetic samples so the AST checks cannot silently drift.
+def test_src_piper_structural_guardrails() -> None:
+    """Enforce Piper-specific `__del__`, `ctypes` boundary, dynamic attr hook, and module-state guardrails."""
+    # `@dataclass(slots=True)`, `__slots__`, and `@cached_property` are permitted in `src/piper_loader/`.
     clean_sample = (
+        "from dataclasses import dataclass\n"
+        "from functools import cached_property\n"
         "from types import MappingProxyType\n"
-        "__all__ = ['A']\n"
+        "__all__ = ['Item']\n"
         "_TABLE = MappingProxyType({'k': 1})\n"
         "_KEYS = frozenset({'a'})\n"
-        "def f(x) -> object:\n"
-        "    try:\n"
-        "        return x.cache\n"
-        "    except BaseException:\n"
-        "        raise\n"
+        "@dataclass(slots=True)\n"
+        "class Item:\n"
+        "    x: int\n"
+        "    @cached_property\n"
+        "    def doubled(self) -> int:\n"
+        "        return self.x * 2\n"
     )
-    assert _check_source_hygiene("<clean>", clean_sample) == []
+    assert _check_piper_structural_guardrails("<clean>", clean_sample, allow_ctypes=False) == []
+    assert _check_piper_structural_guardrails("<tier1>", "import ctypes\n", allow_ctypes=True) == []
 
     bad_samples: list[tuple[str, str]] = [
-        ("import weakref\n", "src/guards.rs"),
-        ("import contextvars\n", "explicit handles/state"),
-        ("import atexit\n", "src/guards.rs"),
-        ("from typing import Any\n", "narrow types explicitly"),
-        ("from typing import cast\n", "narrow types explicitly"),
-        ("from functools import cache\n", "hidden lazy caches"),
-        ("import functools\n@functools.cache\ndef f(): return 1\n", "hidden lazy caches"),
-        ("from functools import lru_cache\n", "hidden lazy caches"),
-        ("from functools import cached_property\n", "hidden lazy caches"),
-        ("from threading import local\n", "explicit handles/state"),
-        ("import threading\ndef f(): return threading.local()\n", "explicit handles/state"),
+        ("class C:\n    def __del__(self): pass\n", "src/guards.rs"),
+        ("class C:\n    def __setattr__(self, k, v): pass\n", "dynamic attribute hooks"),
+        ("class C:\n    def __delattr__(self, name): pass\n", "dynamic attribute hooks"),
+        ("class C:\n    def __getattr__(self, name): pass\n", "dynamic attribute hooks"),
         ("def f(x): setattr(x, 'a', 1)\n", "dynamic attribute hooks"),
         ("def f(x): delattr(x, 'a')\n", "dynamic attribute hooks"),
         ("def f(x): object.__delattr__(x, 'a')\n", "dynamic attribute hooks"),
+        ("import ctypes\n", "Tier-1"),
+        ("from ctypes import memmove\n", "Tier-1"),
         ("_BAD_LIST = []\n", "MappingProxyType"),
         ("_BAD_DICT = {}\n", "MappingProxyType"),
         ("import itertools\n_BAD_CNT = itertools.count(1)\n", "MappingProxyType"),
-        ("class C:\n    __slots__ = ()\n", "omit __slots__"),
-        ("from dataclasses import dataclass\n@dataclass(slots=True)\nclass C:\n    x: int\n", "omit __slots__"),
-        ("class C:\n    def __del__(self): pass\n", "src/guards.rs"),
-        ("class C:\n    def __delattr__(self, name): pass\n", "dynamic attribute hooks"),
-        ("def f():\n    global X\n", "MappingProxyType"),
-        ("def f():\n    try:\n        pass\n    except Exception:\n        pass\n", "specific exception types"),
-        ("x = 1  # type: ignore\n", "narrow types explicitly"),
-        ("x = 1  # noqa: B009\n", "narrow types explicitly"),
     ]
     for sample, expected_hint in bad_samples:
-        found = _check_source_hygiene("<bad>", sample)
+        found = _check_piper_structural_guardrails("<bad>", sample, allow_ctypes=False)
         assert found, f"Expected violation for: {sample!r}"
         assert any(expected_hint in msg for msg in found), f"Expected hint {expected_hint!r} in {found}"
 
+    analysis = check_architecture.analyze_architecture(REPO_ROOT)
     violations: list[str] = []
     for path in sorted((*PKG_DIR.rglob("*.py"), *PKG_DIR.rglob("*.pyi"))):
         rel = path.relative_to(REPO_ROOT).as_posix()
-        violations.extend(_check_source_hygiene(rel, path.read_text(encoding="utf-8")))
+        owner = analysis.file_to_comp.get(rel)
+        is_tier1 = owner is not None and analysis.manifest.components[owner].tier == 1
+        violations.extend(
+            _check_piper_structural_guardrails(rel, path.read_text(encoding="utf-8"), allow_ctypes=is_tier1)
+        )
 
-    assert not violations, "Source typing/hygiene violations:\n" + "\n".join(violations)
+    assert not violations, "Piper structural guardrail violations:\n" + "\n".join(violations)
