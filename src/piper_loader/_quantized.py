@@ -28,6 +28,13 @@ class RegisteredQuantized:
     owned_memory_entry_ids: tuple[int, ...] = ()
 
 
+def build_quantized_metadata_key(
+    metadata: Mapping[str, object],
+) -> tuple[tuple[str, str], ...]:
+    """Return a hashable, order-independent key for quantized weight metadata."""
+    return tuple(sorted((key, repr(value)) for key, value in metadata.items()))
+
+
 def compute_tensor_storage_bytes(tensor: torch.Tensor) -> int:
     """Return GPU/host storage byte size for a plain `Tensor` or `QuantizedWeight`."""
     if isinstance(tensor, QuantizedWeight):
@@ -55,12 +62,7 @@ def _probe_active_target(
     target_type = spec.resolved_active_type
     if target_type is spec.weight_type:
         return target_type, raw_bytes
-    try:
-        return target_type, raw_bytes + compute_tensor_storage_bytes(
-            build_meta_active_for_spec(spec)
-        )
-    except (NotImplementedError, RuntimeError, TypeError, ValueError):
-        return target_type, raw_bytes
+    return target_type, raw_bytes + compute_tensor_storage_bytes(build_meta_active_for_spec(spec))
 
 
 def register_quantized(store: HostStore, spec: QuantizedWeightSpec) -> RegisteredQuantized:

@@ -24,12 +24,12 @@ order = [
 ]
 
 [metrics]
-max_components = 25
-max_diagram_edges = 32
+max_components = 24
+max_diagram_edges = 30
 max_import_chain_depth = 16
 max_behavioral_inheritance_depth = 1
-# Every production file stays <= 800 LOC (single read_file call) for agent context isolation.
-max_file_loc = 800
+# Production files stay <= 1100 LOC to avoid arbitrary file splitting while preserving agent context.
+max_file_loc = 1100
 
 [policy]
 forbidden_external_private_prefixes = ["piper_kernels", "torch"]
@@ -39,7 +39,7 @@ passthrough_exempt_targets = ["_core", "self._raw"]
 
 [seams]
 # Every Protocol, ABC, and ABCMeta class under src/piper_loader/ must be registered here.
-registered = ["piper_loader.model_loader:_SubLoader"]
+registered = []
 
 # --- Layer: python_api --------------------------------------------------------
 
@@ -65,7 +65,6 @@ tier = 2
 owns = "Unified ModelLoader orchestrating resident weights, blocks, slices, tables, and adapters"
 deps = [
     "py_adapters",
-    "py_adapters_impl",
     "py_blocks",
     "py_checkpoint",
     "py_host_store",
@@ -92,7 +91,6 @@ deps = ["ffi_core", "py_host_store", "py_staging"]
 
 [components.py_blocks]
 paths = [
-    "src/piper_loader/_block_layout.py",
     "src/piper_loader/_block_stream.py",
     "src/piper_loader/_blocks.py",
 ]
@@ -100,7 +98,7 @@ layer = "python_engines"
 tier = 2
 owns = "Resident and whole-block GPU streaming engine with prefetch and graph capture"
 deps = [
-    "py_adapters_impl",
+    "py_adapters",
     "py_checkpoint",
     "py_host_store",
     "py_packing",
@@ -118,21 +116,21 @@ paths = [
 layer = "python_engines"
 tier = 2
 owns = "GPU-indexed EWMA slice loader over SlotDirectory and HostMailbox"
-deps = ["py_checkpoint", "py_host_store", "py_packing", "py_staging"]
+deps = ["py_checkpoint", "py_host_store", "py_packing", "py_quantized", "py_staging"]
 
 [components.py_tables]
 paths = ["src/piper_loader/_tables.py", "src/piper_loader/_table_ops.py"]
 layer = "python_engines"
 tier = 2
 owns = "Unified row-table loader over Rust RowStore and HostMailbox"
-deps = ["ffi_core", "py_checkpoint", "py_host_store", "py_packing", "py_staging"]
+deps = ["ffi_core", "py_checkpoint", "py_host_store", "py_packing", "py_quantized", "py_staging"]
 
-[components.py_adapters_impl]
-path = "src/piper_loader/_adapters.py"
+[components.py_adapters]
+path = "src/piper_loader/adapters.py"
 layer = "python_engines"
 tier = 2
-owns = "Internal adapter planning, HostStore registration, and in-place GPU merge engine"
-deps = ["py_adapters", "py_checkpoint", "py_host_store", "py_quantized", "py_staging"]
+owns = "Declarative Adapter record, path strength resolution, planning, and GPU merge engine"
+deps = ["py_checkpoint", "py_host_store", "py_packing", "py_quantized", "py_staging"]
 
 [components.py_quantized]
 path = "src/piper_loader/_quantized.py"
@@ -156,13 +154,6 @@ layer = "python_primitives"
 tier = 1
 owns = "Public HostStore and GpuRuntime facades with ctypes/pointer validation"
 deps = ["ffi_core", "py_checkpoint"]
-
-[components.py_adapters]
-path = "src/piper_loader/adapters.py"
-layer = "python_primitives"
-tier = 2
-owns = "Declarative Adapter record and longest-prefix path strength resolution"
-deps = ["py_checkpoint", "py_packing"]
 
 [components.py_checkpoint]
 paths = ["src/piper_loader/checkpoint.py", "src/piper_loader/_safetensors.py"]

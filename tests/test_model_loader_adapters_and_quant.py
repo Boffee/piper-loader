@@ -249,24 +249,26 @@ def test_set_adapters_recovers_resident_weights_and_mailbox_after_restore_failur
     assert ldr.is_offloaded
 
     new_head = torch.full((8, 8), 5.0)
-    orig_setup = ldr._blocks.streamer._open_mailbox
+    pool = ldr._blocks.stream_pool
+    assert pool is not None
+    orig_setup = pool.open_mailbox
     fail_once = True
 
-    def _boom_once(overflow: list[object]) -> None:
+    def _boom_once() -> None:
         nonlocal fail_once
         if fail_once:
             fail_once = False
             raise RuntimeError("injected mailbox restore failure")
-        orig_setup(overflow)  # type: ignore[arg-type]
+        orig_setup()
 
-    monkeypatch.setattr(ldr._blocks.streamer, "_open_mailbox", _boom_once)
+    monkeypatch.setattr(pool, "open_mailbox", _boom_once)
     with pytest.raises(RuntimeError, match="injected mailbox restore failure"):
         ldr.set_adapters([Adapter(values={"head.weight": new_head})], [1.0])
 
     # Retrying previous (empty) adapters must NOT no-op: it restores base resident weight and mailbox.
     ldr.set_adapters([])
     torch.testing.assert_close(shell.head.weight.data, base_head)
-    assert ldr._blocks.streamer._mailbox is not None and ldr._blocks.streamer._mailbox.is_open
+    assert pool._mailbox is not None and pool._mailbox.is_open
     ldr.close()
 
 
@@ -755,3 +757,58 @@ def test_adapter_version_deduplicates_and_increments_monotonically(tmp_path: Pat
     assert ldr.adapter_version == 5 and tuple(mod[0].weight.shape) == (8, 8)
     torch.testing.assert_close(mod[0].weight.detach(), raw.reshape(8, 8))
     ldr.close()
+
+
+def test_quantized_probe_active_target_fails_fast_on_bad_active_type() -> None:
+    """Broken `active_type` transcode probes must fail fast instead of silently under-counting VRAM."""
+    from piper_kernels.weights import QuantizedWeight
+
+    class _UnsupportedActive(QuantizedWeight):
+        tensor_data_names = ("dense",)
+        tensor_attribute_names = ()
+
+        @staticmethod
+        def __new__(cls, dense: torch.Tensor) -> _UnsupportedActive:
+            obj = torch.Tensor._make_wrapper_subclass(
+                cls, tuple(dense.shape), dtype=dense.dtype, device=dense.device
+            )
+            obj.dense = dense
+            return obj
+
+        def _validate_storage_for_export(self) -> None:
+            pass
+
+    class _BrokenTranscodeWeight(QuantizedWeight):
+        tensor_data_names = ("packed",)
+        tensor_attribute_names = ()
+
+        @staticmethod
+        def __new__(cls, packed: torch.Tensor) -> _BrokenTranscodeWeight:
+            obj = torch.Tensor._make_wrapper_subclass(
+                cls, tuple(packed.shape), dtype=packed.dtype, device=packed.device
+            )
+            obj.packed = packed
+            return obj
+
+        def empty_active(
+            self, target_type: type[torch.Tensor], *, device: torch.device | str | None = None
+        ) -> torch.Tensor:
+            del target_type, device
+            raise ValueError("unsupported active_type transcode target")
+
+        def _validate_storage_for_export(self) -> None:
+            pass
+
+    _, host = _fake_host()
+    spec = QuantizedWeightSpec(
+        _BrokenTranscodeWeight,
+        {"packed": torch.zeros((4, 8), dtype=torch.uint8)},
+        {},
+        active_type=_UnsupportedActive,
+    )
+    with torch.device("meta"):
+        mod = nn.Sequential(nn.Linear(8, 4, bias=False))
+    with pytest.raises(ValueError, match="unsupported active_type transcode target"):
+        ModelLoader(mod, {"0.weight": spec}, store=host, device="cpu")
+    assert host.stats.num_pinned_entries == 0 and host.stats.num_pageable_entries == 0
+

@@ -27,11 +27,11 @@ from piper_loader import (
     stream_slices,
     use_block,
 )
-from piper_loader._slice_layout import (
+from piper_loader._slice_rebalance import (
     compute_offload_vram_bytes as offload_vram_bytes,
     compute_tier_slot_vram_bytes as tier_slot_vram_bytes,
+    plan_tier_rebalance,
 )
-from piper_loader._slice_rebalance import plan_tier_rebalance
 from tests._helpers import (
     GPU,
     make_custom_varrow_trellis_experts,
@@ -1455,7 +1455,8 @@ def test_gpu_rebalance_mixed_bitrate_skew_bidirectional_graphs_and_oom(
     loader.load(max_vram_bytes=mid_budget)
     assert sl.current_tier_num_resident == (3, 3, 1) and loader._table_loader.is_offloaded
     assert loader.vram_bytes <= mid_budget
-    tbl_mailbox_before = loader._table_loader._mailbox
+    assert loader._table_loader._state is not None
+    tbl_mailbox_before = loader._table_loader._state.mailbox
     ple_ids = torch.tensor([0, 7, 15], dtype=torch.int64, device=device)
     ple_ref_gpu = ple_ref.to(device)
 
@@ -1464,7 +1465,8 @@ def test_gpu_rebalance_mixed_bitrate_skew_bidirectional_graphs_and_oom(
 
         _warm_slice_pairs(x[:1], mod, loader, w_dec, ((1, 3), (5, 7), (9, 1)), repeats=12)
         assert loader.rebalance() is True
-        assert loader._table_loader._mailbox is tbl_mailbox_before
+        assert loader._table_loader._state is not None
+        assert loader._table_loader._state.mailbox is tbl_mailbox_before
         after_4b = sl.current_tier_num_resident
         assert after_4b is not None and after_4b[1] > 3 and after_4b[0] < 3 and after_4b[2] == 1
         assert loader.vram_bytes <= mid_budget
@@ -1483,7 +1485,8 @@ def test_gpu_rebalance_mixed_bitrate_skew_bidirectional_graphs_and_oom(
         # Bidirectional shift: heat up 2-bit experts -> shifts slots back to tier 0.
         _warm_slice_pairs(x[:1], mod, loader, w_dec, ((0, 2), (4, 6), (8, 10)), repeats=40)
         assert loader.rebalance() is True
-        assert loader._table_loader._mailbox is tbl_mailbox_before
+        assert loader._table_loader._state is not None
+        assert loader._table_loader._state.mailbox is tbl_mailbox_before
         after_2b = sl.current_tier_num_resident
         assert after_2b is not None and after_2b[0] > after_4b[0] and after_2b[1] < after_4b[1] and after_2b[2] == 1
         assert loader.vram_bytes <= mid_budget
@@ -2063,6 +2066,128 @@ def test_prefetch_slices_wave_max_misses_zero_meta(
                 passes = list(take_res())
                 assert len(passes) == 1 and passes[0][3] is False
         assert staged == []
+
+
+def _patch_fake_hip_env(monkeypatch: pytest.MonkeyPatch) -> list[torch.device]:
+    """Patch PyTorch/runtime to emulate ROCm/HIP (`device.type=='cuda'`, `backend=='hip'`)."""
+    import contextlib
+    from types import SimpleNamespace
+
+    from piper_loader import _slice_runtime
+
+    monkeypatch.setattr(GpuRuntime, "backend", property(lambda _self: "hip"))
+    stream_creates: list[torch.device] = []
+    monkeypatch.setattr(
+        _slice_runtime.WaveStreams,
+        "create",
+        classmethod(
+            lambda cls, dev: stream_creates.append(dev)
+            or SimpleNamespace(copy_stream=SimpleNamespace(synchronize=lambda: None))
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: contextlib.nullcontext())
+    monkeypatch.setattr(
+        torch.cuda,
+        "Event",
+        lambda **_kw: SimpleNamespace(record=lambda _s: None, synchronize=lambda: None),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda _dev=None: SimpleNamespace(cuda_stream=1, synchronize=lambda: None),
+    )
+    return stream_creates
+
+
+def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ROCm/HIP (`device.type=='cuda'`, `backend=='hip'`) must never allocate `WaveStreams` / `copy_stream`."""
+    import contextlib
+    from types import SimpleNamespace
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from piper_loader import _slice_runtime
+
+    ref = _MoeExperts(8, 32, 32, dtype=torch.float32)
+    ckpt = tmp_path / "hip_single_stream.safetensors"
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
+    idx = SafetensorsIndex.open(ckpt)
+    _, host = make_fake_host()
+    stream_creates = _patch_fake_hip_env(monkeypatch)
+
+    with torch.device("meta"):
+        shell = _MoeExperts(8, 32, 32, dtype=torch.float32)
+    with ModelLoader(
+        shell, idx, store=host, device="cuda:0", offload_slices=(shell,), max_active_slices=4
+    ) as loader:
+        with FakeTensorMode():
+            loader.load(max_vram_bytes=loader.min_vram_bytes)
+        sl = loader._slice_loaders[0]
+        assert sl._state is not None and sl._state.offload is not None
+        assert stream_creates == [], f"ROCm/HIP allocated WaveStreams: {stream_creates}"
+        assert sl._state.offload.streams is None
+
+        # Verify 2-ring single-stream wave lookahead (Waves 0..2) uses zero copy streams and drains on break.
+        runtime = sl._state.offload
+        events: list[str] = []
+
+        def _fake_stage(
+            _self: object, _plan: object, start: int, end: int, dst: int, *, is_async: bool = False
+        ):
+            events.append(f"stage:{start}..{end}@dst={dst}:async={is_async}")
+            return (lambda: events.append(f"complete:{start}..{end}")) if is_async else None
+
+        with monkeypatch.context() as mp:
+            mp.setattr(type(runtime), "stage_slices", _fake_stage)
+            mp.setattr(type(runtime), "_resolve_num_waves", lambda _self, w, *, capturing: w.max_waves)
+            mp.setattr(
+                _slice_runtime,
+                "cache_plan_waves_",
+                lambda *a, **k: SimpleNamespace(num_ops=runtime.num_operations_gpu),
+            )
+            mp.setattr(_slice_runtime, "cache_build_wave_map_", lambda *a, **k: None)
+            ring = SimpleNamespace(in_flight=False, stager=None)
+            mp.setattr(runtime.mailbox, "_rings", (ring, SimpleNamespace(in_flight=False, stager=None)))
+            compute_stream = torch.cuda.current_stream()
+
+            def _assert_compute_stream(stream_obj: object) -> contextlib.AbstractContextManager[None]:
+                assert stream_obj is compute_stream, f"HIP must not switch to side stream: {stream_obj}"
+                return contextlib.nullcontext()
+
+            mp.setattr(torch.cuda, "stream", _assert_compute_stream)
+            span = loader._bound.slices_by_module_id[id(shell)].span
+            wave_ids = torch.empty((6,), dtype=torch.int32, device="meta")
+            passes = list(
+                runtime.stream_passes(
+                    span, sl.get_views(span), wave_ids,
+                    max_active=4, promote=True, decay=0.99, capturing=False,
+                    compute_stream=compute_stream,
+                )
+            )
+            assert len(passes) == 4
+            assert events == [
+                "stage:0..2@dst=0:async=True", "complete:0..2",
+                "stage:2..4@dst=2:async=True", "complete:2..4",
+                "stage:4..6@dst=0:async=True", "complete:4..6",
+            ]
+
+            events.clear()
+            for pass_index, _ in enumerate(
+                runtime.stream_passes(
+                    span, sl.get_views(span), wave_ids,
+                    max_active=4, promote=True, decay=0.99, capturing=False,
+                    compute_stream=compute_stream,
+                )
+            ):
+                if pass_index == 1:
+                    break
+            assert events == [
+                "stage:0..2@dst=0:async=True", "complete:0..2",
+                "stage:2..4@dst=2:async=True", "complete:2..4",
+            ]
+
 
 
 def _verify_gpu_wave_pipeline_interrupts(

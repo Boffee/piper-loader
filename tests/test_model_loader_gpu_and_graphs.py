@@ -845,7 +845,8 @@ def test_gpu_eager_block_staging_and_immediate_graph_capture(
     x_gpu = x_cpu.to(device)
     try:
         with torch.inference_mode():
-            mailbox = loader._blocks.streamer._mailbox
+            assert loader._blocks.stream_pool is not None
+            mailbox = loader._blocks.stream_pool._mailbox
             assert mailbox is not None and mailbox.num_rings == 1
 
             out_cold = shell(x_gpu, loader=loader)
@@ -942,7 +943,8 @@ def test_live_gpu_multi_segment_blocks_early_break_and_exception(
         return out_first
 
     try:
-        streamer = loader._blocks.streamer
+        streamer = loader._blocks.stream_pool
+        assert streamer is not None
         assert streamer._mailbox is not None and streamer._mailbox.num_rings == 1
 
         out = _run_all()

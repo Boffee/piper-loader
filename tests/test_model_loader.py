@@ -381,7 +381,10 @@ def test_stream_rejects_one_shot_next_iterator_and_prefetch_reserves_slot(
     loader.unload()
 
 
-def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None:
+def test_prefetch_reserves_buffer_before_gil_release_and_clears_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lock-free `_stage_buffer` marks `in_use=True; current_key=None` before DMA and recovers on error."""
     torch.manual_seed(410)
     ref = _HybridDit(dim=16, n_double=2, n_single=2)
     idx = _save_model_weights(ref, tmp_path / "atomic_claim.safetensors")
@@ -396,52 +399,35 @@ def test_prefetch_slot_claim_is_atomic_across_device_ctx(tmp_path: Path) -> None
         num_block_buffers=1,
     )
     loader.load(max_vram_bytes=loader.min_vram_bytes)
+    pool = loader._blocks.stream_pool
+    assert pool is not None
 
-    # Warm double_blocks[1] into pinned RAM so the racing prefetch exercises the live claim path.
+    with use_block(ref.double_blocks[0], loader):
+        pass
     with use_block(ref.double_blocks[1], loader):
         pass
-    loader._blocks.streamer.invalidate_idle_buffers()
+    # Simulate an error mid-DMA during prefetch: `in_use` is cleared and victim key is invalidated.
+    orig_transfer = host._transfer_batch_to_gpu
+    observed_during_dma: list[tuple[bool, object]] = []
 
-    from piper_loader import _block_stream
+    def failing_pinned_transfer(*args: object, **kwargs: object) -> object:
+        if kwargs.get("pinned_only"):
+            bufs = [b for group in pool._buffers_by_layout.values() for b in group]
+            observed_during_dma.extend((b.in_use, b.current_key) for b in bufs if b.in_use)
+            raise RuntimeError("injected dma failure")
+        return orig_transfer(*args, **kwargs)  # type: ignore[arg-type]
 
+    monkeypatch.setattr(host, "_transfer_batch_to_gpu", failing_pinned_transfer)
+    with pytest.raises(RuntimeError, match="injected dma failure"):
+        with use_block(ref.embed, loader, prefetch=ref.double_blocks[0]):
+            pass
+    monkeypatch.undo()
+    assert observed_during_dma == [(True, None)]
+    assert not loader._blocks.has_active_stream
     expected_w0 = idx["double_blocks.0.fc1.weight"].read_cpu()
-    ctx_entered = threading.Event()
-    ctx_release = threading.Event()
-    orig_device_ctx = _block_stream.enter_device_context
-    block_prefetch_thread = threading.local()
-
-    def gating_device_ctx(device: torch.device, *, enabled: bool = True):
-        if getattr(block_prefetch_thread, "pause", False):
-            ctx_entered.set()
-            assert ctx_release.wait(timeout=5.0)
-        return orig_device_ctx(device, enabled=enabled)
-
-    _block_stream.enter_device_context = gating_device_ctx
-    racer_err: list[BaseException] = []
-
-    def run_paused_prefetch() -> None:
-        block_prefetch_thread.pause = True
-        try:
-            with use_block(ref.embed, loader, prefetch=ref.double_blocks[1]):
-                pass
-        except BaseException as exc:  # pragma: no cover - asserted empty
-            racer_err.append(exc)
-
-    racer = threading.Thread(target=run_paused_prefetch)
-    racer.start()
-    try:
-        assert ctx_entered.wait(timeout=5.0)
-        with use_block(ref.double_blocks[0], loader):
-            ctx_release.set()
-            racer.join(timeout=5.0)
-            torch.testing.assert_close(ref.double_blocks[0].fc1.weight.data, expected_w0)
-            with pytest.raises(RuntimeError, match="while a streamed block is active"):
-                loader.unload()
-    finally:
-        ctx_release.set()
-        racer.join(timeout=5.0)
-        _block_stream.enter_device_context = orig_device_ctx
-    assert not racer_err
+    with use_block(ref.double_blocks[0], loader):
+        torch.testing.assert_close(ref.double_blocks[0].fc1.weight.data, expected_w0)
+    loader.close()
 
 
 def test_negative_validation_early_break_and_abort_staging_recovery(tmp_path: Path) -> None:
@@ -554,7 +540,8 @@ def test_use_prefetch_sequence_multi_layout_and_self_eviction_guard() -> None:
     for blk in (*shell.a_blocks, *shell.b_blocks):
         with use_block(blk, loader):
             pass
-    loader._blocks.streamer.invalidate_idle_buffers()
+    assert loader._blocks.stream_pool is not None
+    loader._blocks.stream_pool.invalidate_idle_buffers()
     st0 = loader.block_stats
 
     # 1. Resident module entering with a multi-layout prefetch list stages both layouts as hits.
@@ -627,7 +614,8 @@ def test_use_prefetch_three_streaming_slots_stages_two_ahead() -> None:
         for blk in shell3.a_blocks[:3]:
             with use_block(blk, loader3):
                 pass
-        loader3._blocks.streamer.invalidate_idle_buffers()
+        assert loader3._blocks.stream_pool is not None
+        loader3._blocks.stream_pool.invalidate_idle_buffers()
         with use_block(shell3.a_blocks[0], loader3, prefetch=(shell3.a_blocks[1], shell3.a_blocks[2])):
             torch.testing.assert_close(shell3.a_blocks[0](x), ref.a_blocks[0](x))
         st = loader3.block_stats
@@ -1036,25 +1024,29 @@ def test_load_live_resize_unchanged_adapters_and_failed_adapter_recovery(
 
     # 2) After a failed set_adapters() leaves dirty params / closed mailbox, load() does a full recovery reload.
     ldr.set_adapters([])
-    orig_setup = ldr._blocks.streamer._open_mailbox
-    fail_once = True
+    pool = ldr._blocks.stream_pool
+    assert pool is not None
+    orig_setup, failed_once = pool.open_mailbox, False
 
-    def _boom_once(overflow: list[object]) -> None:
-        nonlocal fail_once
-        if fail_once:
-            fail_once = False
+    def _boom_once() -> None:
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
             raise RuntimeError("injected mailbox restore failure")
-        orig_setup(overflow)  # type: ignore[arg-type]
+        orig_setup()
 
-    monkeypatch.setattr(ldr._blocks.streamer, "_open_mailbox", _boom_once)
+    monkeypatch.setattr(pool, "open_mailbox", _boom_once)
     with pytest.raises(RuntimeError, match="injected mailbox restore failure"):
         ldr.set_adapters([Adapter(values={"head.weight": torch.full((8, 8), 5.0)})])
 
     assert ldr._blocks.needs_adapter_refresh
     ldr.load(max_vram_bytes=ldr.min_vram_bytes)
-    assert not ldr._blocks.needs_adapter_refresh
+    assert (
+        not ldr._blocks.needs_adapter_refresh
+        and ldr._blocks.stream_pool is not None
+        and ldr._blocks.stream_pool.has_open_mailbox
+    )
     torch.testing.assert_close(shell.head.weight.data, base_head)
-    assert ldr._blocks.streamer.has_open_mailbox
     ldr.close()
 
     # 3) On device="cpu" with a real GPU HostStore, offloaded blocks need no mailbox -> live resize stays in-place.
@@ -1223,7 +1215,8 @@ def test_eager_stream_blocks_bypasses_mailbox_and_uses_single_capture_ring(
         x = torch.randn(2, 16)
         expected = ref(x)
         try:
-            mailbox = loader._blocks.streamer._mailbox
+            assert loader._blocks.stream_pool is not None
+            mailbox = loader._blocks.stream_pool._mailbox
             assert mailbox is not None and mailbox.num_rings == 1
             for _ in range(2):
                 torch.testing.assert_close(shell(x, loader=loader), expected)
@@ -1258,7 +1251,8 @@ def test_eager_tail_prefetch_exception_and_capture_transition_zero_gpu_syncs(
         # Normal exit keeps warm tail-prefetched block in its GPU buffer for the next block.
         with use_block(shell.single_blocks[0], loader):
             pass
-        loader._blocks.streamer.invalidate_idle_buffers()
+        assert loader._blocks.stream_pool is not None
+        loader._blocks.stream_pool.invalidate_idle_buffers()
         h = shell.embed(x)
         for blk in stream_blocks(shell.double_blocks, loader, prefetch=shell.single_blocks[0]):
             h = blk(h)
@@ -1374,9 +1368,10 @@ def test_streaming_block_slab_padding_included_in_vram_budget_and_reporting(
         loader.load(max_vram_bytes=loader.min_vram_bytes)
         assert loader.num_resident_blocks == 0 and loader.num_streamed_blocks == 4
         assert loader.vram_bytes == 2 * 2304
+        assert loader._blocks.stream_pool is not None
         buffers = [
             buf
-            for bufs in loader._blocks.streamer._buffers_by_layout.values()
+            for bufs in loader._blocks.stream_pool._buffers_by_layout.values()
             for buf in bufs
         ]
         assert sum(int(b.raw_slab.nbytes) for b in buffers if b.raw_slab is not None) == loader.vram_bytes
@@ -1417,7 +1412,7 @@ def test_dual_ring_slice_split_exception_order() -> None:
     """CPU CI: split-wave ring-0 fault drains ring 1 without masking, even inside an active `except`."""
     from types import SimpleNamespace
 
-    from piper_loader._slice_runtime import OffloadRuntime
+    from piper_loader._slice_runtime import SliceOffloadRuntime
     from piper_loader._staging import MailboxPipeline
 
     calls: list[str] = []
@@ -1433,11 +1428,11 @@ def test_dual_ring_slice_split_exception_order() -> None:
         validate_status=lambda: None, mailbox=object(), num_rings=2, num_free_rings=2, max_entries=16
     )
     fake_mailbox.open_pipeline = lambda: MailboxPipeline(fake_mailbox)  # type: ignore[arg-type]
-    fake_runtime = object.__new__(OffloadRuntime)
+    fake_runtime = object.__new__(SliceOffloadRuntime)
     object.__setattr__(fake_runtime, "mailbox", fake_mailbox)
     object.__setattr__(fake_runtime, "slab_transfer_bytes", (4 * 1024 * 1024,))
 
-    orig_stage = OffloadRuntime.stage_slices
+    orig_stage = SliceOffloadRuntime.stage_slices
     submits = 0
 
     def _fake_stage(plan: object, s: int, e: int, d: int, *, is_async: bool = False):
@@ -1477,13 +1472,21 @@ def test_dual_ring_slice_split_exception_order() -> None:
         plan_ready=fake_event_fail, copy_stream=fake_stream, copy_join=fake_event_ok
     )
     wave_obj = _WavePlan(
-        plan=SimpleNamespace(), max_misses=4, wave_slots=2, use_double_buffer=True,  # type: ignore[arg-type]
-        can_pipeline=True, gpu=(fake_streams, fake_stream), on_copy_stream=True, pipeline=pipe,  # type: ignore[arg-type]
+        plan=SimpleNamespace(),  # type: ignore[arg-type]
+        max_misses=4,
+        wave_slots=2,
+        use_double_buffer=True,
+        can_async_wave=True,
+        can_pipeline_copy=True,
+        compute_stream=fake_stream,  # type: ignore[arg-type]
+        on_copy_stream=True,
+        pipeline=pipe,
     )
     object.__setattr__(fake_runtime, "device", torch.device("cpu"))
+    object.__setattr__(fake_runtime, "streams", fake_streams)
     object.__setattr__(fake_runtime, "_stream_cleanup", lambda _s, *, exception_active: contextlib.nullcontext())
     with pytest.raises(RuntimeError, match="event boom"):
-        OffloadRuntime._finish_wave(fake_runtime, wave_obj, exception_active=False)
+        SliceOffloadRuntime._finish_wave(fake_runtime, wave_obj, exception_active=False)
     assert drained_wave == ["wave1"] and pipe.is_empty
 
 
@@ -1586,7 +1589,8 @@ def test_num_block_buffers_1_scan_ahead_vram_prefix_nonuniform_and_early_break(
 
     seen_host_prefetches: list[tuple[int, ...]] = []
     clear_calls = 0
-    streamer = loader._blocks.streamer
+    streamer = loader._blocks.stream_pool
+    assert streamer is not None
     orig_prefetch_host = streamer._prefetch_host_blocks
     orig_guard = loader._guard
 
@@ -1844,7 +1848,8 @@ def test_eager_prefetch_protects_buffered_hit_and_active_value_adapter(tmp_path:
         host.clear_idle()
         with use_block(shell.single_blocks[0], loader):
             torch.testing.assert_close(shell.single_blocks[0].fc1.weight.data, repl_w)
-        loader._blocks.streamer.invalidate_idle_buffers()
+        assert loader._blocks.stream_pool is not None
+        loader._blocks.stream_pool.invalidate_idle_buffers()
         st_val = loader.block_stats
         with use_block(shell.double_blocks[0], loader, prefetch=shell.single_blocks[0]):
             assert loader.block_stats.prefetches == st_val.prefetches + 1
@@ -1856,20 +1861,19 @@ def test_eager_prefetch_protects_buffered_hit_and_active_value_adapter(tmp_path:
         loader.close()
 
 
-def test_eager_prefetch_post_copy_toctou_invalidates_buffer_and_counts_eviction(
+def test_eager_block_with_lora_batches_into_single_transfer_and_atomic_toctou(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#149: Post-copy `_PrefetchSkippedError` TOCTOU invalidates overwritten buffer and increments evictions."""
+    """Block + LoRA eager staging batches base + adapter entries into 1 FFI transfer (atomic TOCTOU)."""
     torch.manual_seed(1494)
     ref = _HybridDit(dim=32, n_double=3, n_single=2)
     idx = _save_model_weights(ref, tmp_path / "issue149_post_toctou_base.safetensors")
     x = torch.randn(2, 32)
+    out_dim, in_dim = ref.double_blocks[2].fc1.weight.shape
+    lora_a, lora_b = torch.randn(4, in_dim) * 0.05, torch.randn(out_dim, 4) * 0.05
     lora_path = tmp_path / "issue149_post_toctou.safetensors"
     save_file(
-        {
-            "double_blocks.2.fc1.lora_A.weight": torch.randn(4, 32) * 0.05,
-            "double_blocks.2.fc1.lora_B.weight": torch.randn(32, 4) * 0.05,
-        },
+        {"double_blocks.2.fc1.lora_A.weight": lora_a, "double_blocks.2.fc1.lora_B.weight": lora_b},
         lora_path,
     )
     lora_idx = SafetensorsIndex.open(lora_path)
@@ -1884,38 +1888,49 @@ def test_eager_prefetch_post_copy_toctou_invalidates_buffer_and_counts_eviction(
     )
     loader.load(max_vram_bytes=loader.min_vram_bytes)
     try:
-        # Warm double_blocks[2] base weights before installing LoRA, then occupy both GPU buffers.
-        with use_block(shell.double_blocks[2], loader):
-            pass
+        # 1. Eager miss with LoRA issues EXACTLY 1 batched `_transfer_batch_to_gpu` call (base + A + B).
         loader.set_adapters([Adapter({k: lora_idx[k] for k in lora_idx})], [1.0])
+        orig_transfer = host._transfer_batch_to_gpu
+        batch_sizes: list[int] = []
+        monkeypatch.setattr(
+            host,
+            "_transfer_batch_to_gpu",
+            lambda eids, *a, **k: (batch_sizes.append(len(eids)), orig_transfer(eids, *a, **k))[1],
+        )
+        with use_block(shell.double_blocks[2], loader):
+            out = shell.double_blocks[2](x)
+        monkeypatch.undo()
+        assert len(batch_sizes) == 1 and batch_sizes[0] > 2
+        ref.double_blocks[2].fc1.weight.data.addmm_(lora_b, lora_a)
+        torch.testing.assert_close(out, ref.double_blocks[2](x))
+
+        # 2. Concurrent `pinned_only=True` TOCTOU miss on block+LoRA prefetch returns None before
+        #    writing any bytes -> victim buffer (`double_blocks[1]`) stays an intact cache hit!
         with use_block(shell.double_blocks[0], loader), use_block(shell.double_blocks[1], loader):
             pass
+        pinned_calls = 0
 
-        orig_transfer = host._transfer_batch_to_gpu
-        calls = 0
+        def fail_pinned(*args: object, **kwargs: object) -> object:
+            nonlocal pinned_calls
+            if kwargs.get("pinned_only"):
+                pinned_calls += 1
+                return None
+            return orig_transfer(*args, **kwargs)  # type: ignore[arg-type]
 
-        def fail_second_pinned(*args, **kwargs):
-            nonlocal calls
-            if not kwargs.get("pinned_only"):
-                return orig_transfer(*args, **kwargs)
-            calls += 1
-            return orig_transfer(*args, **kwargs) if calls == 1 else None
-
-        st_post = loader.block_stats
+        st_before = loader.block_stats
         monkeypatch.setattr(host, "_is_all_pinned", lambda _ids: True)
-        monkeypatch.setattr(host, "_transfer_batch_to_gpu", fail_second_pinned)
+        monkeypatch.setattr(host, "_transfer_batch_to_gpu", fail_pinned)
         with use_block(shell.double_blocks[0], loader, prefetch=shell.double_blocks[2]):
             pass
         monkeypatch.undo()
-        assert calls == 2
-        assert loader.block_stats.prefetches == st_post.prefetches
-        assert loader.block_stats.evictions == st_post.evictions + 1
-        assert not loader._blocks.has_active_stream
-        # Buffer holding double_blocks[1] was overwritten by base DMA -> invalidated (miss, not corrupt hit).
-        misses_before = loader.block_stats.misses
+        assert pinned_calls == 1 and not loader._blocks.has_active_stream
+        assert (loader.block_stats.prefetches, loader.block_stats.evictions) == (
+            st_before.prefetches, st_before.evictions
+        )
+        hits_before = loader.block_stats.hits
         with use_block(shell.double_blocks[1], loader):
             _ = shell.double_blocks[1](x)
-        assert loader.block_stats.misses == misses_before + 1
+        assert loader.block_stats.hits == hits_before + 1
     finally:
         loader.close()
 
