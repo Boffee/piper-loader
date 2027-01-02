@@ -2106,13 +2106,43 @@ def _patch_fake_hip_env(monkeypatch: pytest.MonkeyPatch) -> list[torch.device]:
     return stream_creates
 
 
-class _Uint8Experts(nn.Module):
-    """Uint8 buffer-backed expert module that avoids `aten.view.dtype` under CPU-only `FakeTensorMode`."""
+def _open_fake_cuda_offload_runtime(
+    loader: ModelLoader[nn.Module],
+) -> tuple[object, object]:
+    """Open a `SliceOffloadRuntime` for `device='cuda:0'` using only constructor ops under `FakeTensorMode`."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
 
-    def __init__(self, num_experts: int = 8, hidden: int = 32, inter: int = 32) -> None:
-        super().__init__()
-        self.register_buffer("gate_up", torch.randint(0, 255, (num_experts, 2 * inter, hidden), dtype=torch.uint8))
-        self.register_buffer("down", torch.randint(0, 255, (num_experts, hidden, inter), dtype=torch.uint8))
+    from piper_loader import _slice_runtime
+
+    sl = loader._bound.slice_loaders[0]
+    assert sl._state is not None and sl._state.offload is not None
+    meta_offload = sl._state.offload
+    storage_ids = _slice_runtime.SliceStorageIds(
+        sl._fixed_entry_ids, sl._payload_entry_ids, sl._slice_payload_bytes
+    )
+    with FakeTensorMode():
+        runtime = _slice_runtime.open_offload_runtime(
+            sl.store,
+            torch.device("cuda:0"),
+            sl._guard,
+            sl.budget,
+            storage_ids,
+            meta_offload.tier_num_resident,
+            (),
+            meta_offload.directory,
+            sl._state.device_slabs,
+            sl._state.device_offsets,
+        )
+    # Keep wave_maps on `meta` so `stream_passes()` slicing never invokes CUDA ops on CPU-only torch builds.
+    object.__setattr__(
+        runtime,
+        "wave_maps",
+        (
+            torch.empty((sl.budget.num_slices,), dtype=torch.int32, device="meta"),
+            torch.empty((sl.budget.num_slices,), dtype=torch.int32, device="meta"),
+        ),
+    )
+    return sl, runtime
 
 
 def _patch_mock_cuda_wave_env(
@@ -2186,28 +2216,25 @@ def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
     import contextlib
     from types import SimpleNamespace
 
-    from torch._subclasses.fake_tensor import FakeTensorMode
-
     from piper_loader import _slice_runtime
 
+    ref = _MoeExperts(8, 32, 32, dtype=torch.float32)
     ckpt = tmp_path / "hip_single_stream.safetensors"
-    save_file({k: v.detach().clone() for k, v in _Uint8Experts().state_dict().items()}, ckpt)
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
     _, host = make_fake_host()
     stream_creates = _patch_fake_hip_env(monkeypatch)
 
     with torch.device("meta"):
-        shell = _Uint8Experts()
+        shell = _MoeExperts(8, 32, 32, dtype=torch.float32)
     with ModelLoader(
-        shell, idx, store=host, device="cuda:0", offload_slices=(shell,), max_active_slices=4
+        shell, idx, store=host, device="meta", offload_slices=(shell,), max_active_slices=4
     ) as loader:
-        with FakeTensorMode():
-            loader.load(max_vram_bytes=loader.min_vram_bytes)
-        sl = loader._bound.slice_loaders[0]
-        assert sl._state is not None and sl._state.offload is not None
-        assert stream_creates == [] and sl._state.offload.streams is None
+        loader.load(max_vram_bytes=loader.min_vram_bytes)
+        sl, runtime = _open_fake_cuda_offload_runtime(loader)
+        assert isinstance(runtime, _slice_runtime.SliceOffloadRuntime)
+        assert stream_creates == [] and runtime.streams is None
 
-        runtime = sl._state.offload
         events: list[str] = []
 
         def _fake_stage(
@@ -2222,6 +2249,7 @@ def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
 
         with monkeypatch.context() as mp:
             mp.setattr(type(runtime), "stage_slices", _fake_stage)
+            mp.setattr(type(runtime), "_record_control_d2h", lambda *a, **k: None)
             mp.setattr(type(runtime), "_resolve_num_waves", lambda _self, w, *, capturing: w.max_waves)
             mp.setattr(
                 _slice_runtime,
@@ -2243,9 +2271,10 @@ def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
             mp.setattr(torch.cuda, "stream", _assert_compute_stream)
             span = loader._bound.slices_by_module_id[id(shell)].span
             wave_ids = torch.empty((6,), dtype=torch.int32, device="meta")
+            views = sl.get_views(span)  # type: ignore[attr-defined]
             passes = list(
                 runtime.stream_passes(
-                    span, sl.get_views(span), wave_ids,
+                    span, views, wave_ids,
                     max_active=4, promote=True, decay=0.99, capturing=False,
                     compute_stream=compute_stream,
                 )
@@ -2260,7 +2289,7 @@ def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
             events.clear()
             for pass_index, _ in enumerate(
                 runtime.stream_passes(
-                    span, sl.get_views(span), wave_ids,
+                    span, views, wave_ids,
                     max_active=4, promote=True, decay=0.99, capturing=False,
                     compute_stream=compute_stream,
                 )
@@ -2273,12 +2302,10 @@ def test_hip_backend_never_allocates_wave_streams_and_stays_single_stream(
             ]
 
         # Negative control: NVIDIA CUDA (`backend == "cuda"`) DOES allocate WaveStreams.
-        loader.unload()
         monkeypatch.setattr(GpuRuntime, "backend", property(lambda _self: "cuda"))
-        with FakeTensorMode():
-            loader.load(max_vram_bytes=loader.min_vram_bytes)
-        assert stream_creates == [torch.device("cuda:0")]
-        assert sl._state is not None and sl._state.offload is not None and sl._state.offload.streams is not None
+        _, cuda_runtime = _open_fake_cuda_offload_runtime(loader)
+        assert isinstance(cuda_runtime, _slice_runtime.SliceOffloadRuntime)
+        assert stream_creates == [torch.device("cuda:0")] and cuda_runtime.streams is not None
 
 
 def test_slice_runtime_wave0_error_drains_on_copy_stream_and_rejects_stream_switch(
@@ -2287,27 +2314,25 @@ def test_slice_runtime_wave0_error_drains_on_copy_stream_and_rejects_stream_swit
     """NVIDIA `WaveStreams` drains `_start_wave0` errors on `copy_stream` and rejects stream switches."""
     from types import SimpleNamespace
 
-    from torch._subclasses.fake_tensor import FakeTensorMode
-
     from piper_loader import _slice_runtime
 
+    ref = _MoeExperts(8, 32, 32, dtype=torch.float32)
     ckpt = tmp_path / "cuda_wave_err.safetensors"
-    save_file({k: v.detach().clone() for k, v in _Uint8Experts().state_dict().items()}, ckpt)
+    save_file({k: v.detach().clone() for k, v in ref.state_dict().items()}, ckpt)
     idx = SafetensorsIndex.open(ckpt)
     _, host = make_fake_host()
     trace, active_stream, compute_stream, other_stream, cur_stream_box = _patch_mock_cuda_wave_env(monkeypatch)
 
     with torch.device("meta"):
-        shell = _Uint8Experts()
+        shell = _MoeExperts(8, 32, 32, dtype=torch.float32)
     with ModelLoader(
-        shell, idx, store=host, device="cuda:0", offload_slices=(shell,), max_active_slices=4
+        shell, idx, store=host, device="meta", offload_slices=(shell,), max_active_slices=4
     ) as loader:
-        with FakeTensorMode():
-            loader.load(max_vram_bytes=loader.min_vram_bytes)
-        sl = loader._bound.slice_loaders[0]
-        assert sl._state is not None and sl._state.offload is not None
-        runtime = sl._state.offload
+        loader.load(max_vram_bytes=loader.min_vram_bytes)
+        sl, runtime = _open_fake_cuda_offload_runtime(loader)
+        assert isinstance(runtime, _slice_runtime.SliceOffloadRuntime)
         span = loader._bound.slices_by_module_id[id(shell)].span
+        views = sl.get_views(span)  # type: ignore[attr-defined]
         wave_ids = torch.empty((6,), dtype=torch.int32, device="meta")
 
         def _fake_stage(
@@ -2345,7 +2370,7 @@ def test_slice_runtime_wave0_error_drains_on_copy_stream_and_rejects_stream_swit
                 with pytest.raises(RuntimeError, match="wave0 boom"):
                     list(
                         runtime.stream_passes(
-                            span, sl.get_views(span), wave_ids,
+                            span, views, wave_ids,
                             max_active=4, promote=True, decay=0.99, capturing=False,
                             compute_stream=compute_stream,  # type: ignore[arg-type]
                         )
@@ -2357,7 +2382,7 @@ def test_slice_runtime_wave0_error_drains_on_copy_stream_and_rejects_stream_swit
             # 2. Switching current CUDA stream between Pass 0 and Wave 0 fails closed and joins `copy_stream`.
             trace.clear()
             gen = runtime.stream_passes(
-                span, sl.get_views(span), wave_ids,
+                span, views, wave_ids,
                 max_active=4, promote=True, decay=0.99, capturing=False,
                 compute_stream=compute_stream,  # type: ignore[arg-type]
             )

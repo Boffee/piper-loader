@@ -1004,13 +1004,19 @@ def test_mailbox_handle_normalizes_cuda_device_orphans_failed_ring_and_flattens_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Unindexed `cuda` normalizes, failed `finish_next()` orphans its ring, and 2-D `ids` flatten cleanly."""
+    import contextlib
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
     _, host = make_fake_host(max_pinned_bytes=64 * 1024, max_pageable_bytes=0, chunk_bytes=4096)
 
-    # 1. Unindexed torch.device("cuda") resolves to cuda:<current_device>.
+    # 1. Unindexed torch.device("cuda") resolves to cuda:<current_device> (works on CPU-only torch too).
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    h_cuda = MailboxHandle(
-        host.runtime, torch.device("cuda"), store=host, max_entries=8, max_slabs=1, max_slab_bytes=(64,)
-    )
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: contextlib.nullcontext())
+    with FakeTensorMode():
+        h_cuda = MailboxHandle(
+            host.runtime, torch.device("cuda"), store=host, max_entries=8, max_slabs=1, max_slab_bytes=(64,)
+        )
     try:
         assert h_cuda.device == torch.device("cuda:0")
     finally:
