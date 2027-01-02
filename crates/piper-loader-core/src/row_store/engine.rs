@@ -595,10 +595,10 @@ pub(super) fn parse_field_tensor(
             SliceLayout::Contiguous { offset } => (*offset, row_bytes as u64),
             SliceLayout::Strided2D {
                 offset,
-                chunk_bytes,
+                run_bytes,
                 stride_bytes,
-                num_chunks,
-            } if *chunk_bytes == row_bytes && *num_chunks as u64 == segment_rows => {
+                num_runs,
+            } if *run_bytes == row_bytes && *num_runs as u64 == segment_rows => {
                 (*offset, *stride_bytes)
             }
             _ => {

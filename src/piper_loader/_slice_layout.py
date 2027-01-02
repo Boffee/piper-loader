@@ -24,7 +24,7 @@ from .checkpoint import (
     FileTensor,
     QuantizedWeightSpec,
     WeightSource,
-    _read_limited_cpu_slot,
+    _read_limited_cpu_field,
 )
 
 SliceTarget = tuple[str, tuple[ParameterTarget, ...], tuple[int, ...], torch.dtype]
@@ -49,8 +49,8 @@ class _QuantizedProjectionLayout:
     name: str
     weight_type: type[QuantizedWeight]
     metadata: Mapping[str, object]
-    fixed_slot_fields: tuple[tuple[str, PackedField], ...]
-    variable_slots: tuple[tuple[str, str, int], ...]  # (payload_slot, offset_slot, table_index)
+    fixed_fields: tuple[tuple[str, PackedField], ...]
+    variable_fields: tuple[tuple[str, str, int], ...]  # (payload_field, offset_field, table_index)
 
 
 @dataclass(frozen=True)
@@ -132,29 +132,29 @@ def _infer_plain_field(name: str, sources: Sequence[WeightSource], offset: int) 
 
 
 def _wrap_quantized_slab(
-    byte_slab: torch.Tensor,
+    byte_buffer: torch.Tensor,
     projection: _QuantizedProjectionLayout,
     *,
     payload_slabs: Sequence[torch.Tensor] = (),
     slot_offsets: Sequence[torch.Tensor] = (),
 ) -> QuantizedWeight:
     tensors: dict[str, torch.Tensor] = {
-        slot_name: build_strided_view(byte_slab, field_spec)
-        for slot_name, field_spec in projection.fixed_slot_fields
+        field_name: build_strided_view(byte_buffer, field_spec)
+        for field_name, field_spec in projection.fixed_fields
     }
-    if projection.variable_slots:
+    if projection.variable_fields:
         if not payload_slabs or not slot_offsets:
             raise ValueError(
                 f"Projection {projection.name!r} requires payload_slabs and slot_offsets."
             )
-        for payload_slot, offset_slot, table_index in projection.variable_slots:
-            tensors[payload_slot] = payload_slabs[table_index]
-            tensors[offset_slot] = slot_offsets[table_index]
+        for payload_field, offset_field, table_index in projection.variable_fields:
+            tensors[payload_field] = payload_slabs[table_index]
+            tensors[offset_field] = slot_offsets[table_index]
     return projection.weight_type.from_storage(tensors, projection.metadata)
 
 
 def build_weight_views(
-    byte_slab: torch.Tensor,
+    byte_buffer: torch.Tensor,
     layout: SliceLayout,
     *,
     payload_slabs: Sequence[torch.Tensor] = (),
@@ -163,10 +163,10 @@ def build_weight_views(
     return MappingProxyType(
         {
             field_spec.name: (
-                build_strided_view(byte_slab, field_spec)
+                build_strided_view(byte_buffer, field_spec)
                 if isinstance(field_spec, PackedField)
                 else _wrap_quantized_slab(
-                    byte_slab, field_spec, payload_slabs=payload_slabs, slot_offsets=slot_offsets
+                    byte_buffer, field_spec, payload_slabs=payload_slabs, slot_offsets=slot_offsets
                 )
             )
             for field_spec in layout.fields
@@ -180,43 +180,43 @@ def _validate_quantized_column_slices(
     metadata: dict[str, object],
     specs: Sequence[QuantizedWeightSpec],
     fixed_fields: Sequence[tuple[str, PackedField]],
-    variable_slots: Sequence[tuple[str, str, int]],
+    variable_fields: Sequence[tuple[str, str, int]],
 ) -> None:
     cpu_names = tuple(weight_type.cpu_validated_slots)
-    if not (variable_slots or cpu_names):
+    if not (variable_fields or cpu_names):
         return
     with torch.inference_mode(False):
         fixed_meta = {
-            slot_name: torch.empty(field_spec.shape, dtype=field_spec.dtype, device="meta")
-            for slot_name, field_spec in fixed_fields
+            field_name: torch.empty(field_spec.shape, dtype=field_spec.dtype, device="meta")
+            for field_name, field_spec in fixed_fields
         }
     shells: dict[tuple[int, ...], QuantizedWeight] = {}
     for spec in specs:
         variable_lengths = tuple(
-            spec.storage[payload_slot].nbytes for payload_slot, _, _ in variable_slots
+            spec.storage[payload_field].nbytes for payload_field, _, _ in variable_fields
         )
         shell = shells.get(variable_lengths)
         if shell is None:
             with torch.inference_mode(False):
                 meta_tensors = dict(fixed_meta)
-                for (payload_slot, _, _), length in zip(
-                    variable_slots, variable_lengths, strict=True
+                for (payload_field, _, _), length in zip(
+                    variable_fields, variable_lengths, strict=True
                 ):
-                    meta_tensors[payload_slot] = torch.empty(
+                    meta_tensors[payload_field] = torch.empty(
                         (length,), dtype=torch.uint8, device="meta"
                     )
                 shell = weight_type.from_storage(meta_tensors, metadata)
             shells[variable_lengths] = shell
         if cpu_names:
-            cpu_slots = {
-                slot_name: _read_limited_cpu_slot(
-                    spec.storage[slot_name], f"{name}.{slot_name}", require_frozen_cpu=True
+            cpu_fields = {
+                field_name: _read_limited_cpu_field(
+                    spec.storage[field_name], f"{name}.{field_name}", require_frozen_cpu=True
                 )
-                for slot_name in cpu_names
-                if slot_name in spec.storage
+                for field_name in cpu_names
+                if field_name in spec.storage
             }
-            if cpu_slots:
-                shell.validate_cpu_slots(cpu_slots)
+            if cpu_fields:
+                shell.validate_cpu_slots(cpu_fields)
 
 
 def _align_quantized_column(
@@ -272,36 +272,36 @@ def _process_quantized_column(
     aligned = _align_quantized_column(name, specs)
     weight_type = aligned[0].weight_type
     metadata = dict(aligned[0].metadata)
-    slot_keys = tuple(aligned[0].storage)
+    field_keys = tuple(aligned[0].storage)
 
     variable_map = dict(weight_type.variable_storage_slots)
     fixed_fields: list[tuple[str, PackedField]] = []
-    variable_slots: list[tuple[str, str, int]] = []
-    for slot_name in slot_keys:
-        column = [spec.storage[slot_name] for spec in aligned]
-        if slot_name in variable_map and len(column[0].shape) == 1:
+    variable_fields: list[tuple[str, str, int]] = []
+    for field_name in field_keys:
+        column = [spec.storage[field_name] for spec in aligned]
+        if field_name in variable_map and len(column[0].shape) == 1:
             for index, source in enumerate(column):
                 dtype, shape = source.dtype, tuple(source.shape)
                 if dtype is not torch.uint8 or len(shape) != 1 or shape[0] <= 0:
                     raise ValueError(
-                        f"Item {index} variable slot {name}.{slot_name!r} must be non-empty 1-D uint8."
+                        f"Item {index} variable field {name}.{field_name!r} must be non-empty 1-D uint8."
                     )
-            variable_slots.append((slot_name, variable_map[slot_name], num_tables))
+            variable_fields.append((field_name, variable_map[field_name], num_tables))
             num_tables += 1
             for index, source in enumerate(column):
                 slice_variables[index].append(source)
         else:
-            field_spec = _infer_plain_field(f"{name}.{slot_name}", column, offset)
-            fixed_fields.append((slot_name, field_spec))
+            field_spec = _infer_plain_field(f"{name}.{field_name}", column, offset)
+            fixed_fields.append((field_name, field_spec))
             offset = align_up(offset + field_spec.field_bytes)
             for index, source in enumerate(column):
                 slice_fixed[index].append((field_spec.offset, source))
 
     _validate_quantized_column_slices(
-        name, weight_type, metadata, aligned, fixed_fields, variable_slots
+        name, weight_type, metadata, aligned, fixed_fields, variable_fields
     )
     layout = _QuantizedProjectionLayout(
-        name, weight_type, MappingProxyType(metadata), tuple(fixed_fields), tuple(variable_slots)
+        name, weight_type, MappingProxyType(metadata), tuple(fixed_fields), tuple(variable_fields)
     )
     return layout, offset, num_tables
 
@@ -416,8 +416,8 @@ def build_layout_grouping_key(layout: SliceLayout) -> tuple[object, ...]:
             assert isinstance(field_spec, _QuantizedProjectionLayout)
             metadata = build_quantized_metadata_key(field_spec.metadata)
             fixed = tuple(
-                (slot_name, field.dtype, field.shape, field.offset)
-                for slot_name, field in field_spec.fixed_slot_fields
+                (field_name, field.dtype, field.shape, field.offset)
+                for field_name, field in field_spec.fixed_fields
             )
             parts.append(
                 (
@@ -426,7 +426,7 @@ def build_layout_grouping_key(layout: SliceLayout) -> tuple[object, ...]:
                     field_spec.weight_type,
                     metadata,
                     fixed,
-                    field_spec.variable_slots,
+                    field_spec.variable_fields,
                 )
             )
     return tuple(parts)

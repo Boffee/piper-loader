@@ -920,9 +920,9 @@ fn file_tensor_stack_and_gather_collapse() {
         SliceLayout::gather([(10, 4), (20, 4), (30, 4)]),
         SliceLayout::Strided2D {
             offset: 10,
-            chunk_bytes: 4,
+            run_bytes: 4,
             stride_bytes: 10,
-            num_chunks: 3,
+            num_runs: 3,
         }
     );
 }

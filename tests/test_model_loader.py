@@ -891,22 +891,27 @@ def test_entry_guard_unregister_all_rejects_pending_tickets() -> None:
     """EntryGuard refuses unregister_all with pending tickets (with or without owned IDs)."""
     _, host = _fake_host()
     guard = host._create_guard(torch.device("cpu"))
-    guard.record_ticket(1, 41, None)
+    shared = host._register(torch.ones((8, 8), dtype=torch.float32))
+    dst = torch.empty((8, 8), dtype=torch.float32)
+    tk1 = host._transfer_batch_to_gpu([shared], [int(dst.data_ptr())], stream=1, guard=guard, keep_alive=(dst,))
+    assert tk1 > 0 and guard.has_pending_tickets()
     with pytest.raises(RuntimeError, match="pending"):
         guard.unregister_all()
-    guard.clear_ticket(1, 41)
+    guard.drain_tickets()
+    assert not guard.has_pending_tickets()
 
     wid = host._register(torch.ones((8, 8), dtype=torch.float32))
     wid2 = host._register(torch.zeros((8, 8), dtype=torch.float32))
     guard.track_entries((wid, wid2))
-    guard.record_ticket(1, 42, None)
+    tk2 = host._transfer_batch_to_gpu([wid], [int(dst.data_ptr())], stream=1, guard=guard, keep_alive=(dst,))
+    assert tk2 > tk1 and guard.has_pending_tickets()
     with pytest.raises(RuntimeError, match="pending"):
         guard.unregister_all()
     with pytest.raises(RuntimeError, match="pending"):
         guard.unregister_entries((wid,))
     guard.unregister_entries(())  # empty selection is a no-op
     assert host._raw.get_entry_bytes(wid) == 8 * 8 * 4
-    guard.clear_ticket(1, 42)
+    guard.drain_tickets()
     guard.unregister_entries((wid,))
     with pytest.raises(ValueError, match="unknown EntryId"):
         host._raw.get_entry_bytes(wid)
@@ -1349,7 +1354,7 @@ def test_cold_block_staging_surfaces_checkpoint_error_and_recovers_on_unload(
 def test_streaming_block_slab_padding_included_in_vram_budget_and_reporting(
     tmp_path: Path,
 ) -> None:
-    """64B raw_slab padding is reflected in min_vram_bytes, vram_bytes, and plan_num_resident."""
+    """64B raw_buffer padding is reflected in min_vram_bytes, vram_bytes, and plan_num_resident."""
     torch.manual_seed(1392)
 
     class _MixedScalarBlock(nn.Module):
@@ -1387,7 +1392,7 @@ def test_streaming_block_slab_padding_included_in_vram_budget_and_reporting(
             for bufs in loader._blocks.stream_pool._buffers_by_layout.values()
             for buf in bufs
         ]
-        assert sum(int(b.raw_slab.nbytes) for b in buffers if b.raw_slab is not None) == loader.vram_bytes
+        assert sum(int(b.raw_buffer.nbytes) for b in buffers if b.raw_buffer is not None) == loader.vram_bytes
     finally:
         loader.close()
 
@@ -1611,7 +1616,6 @@ def test_num_block_buffers_1_scan_ahead_vram_prefix_nonuniform_and_early_break(
     spy_guard = _SpyGuard()
     monkeypatch.setattr(streamer, "_prefetch_host_blocks", spy_prefetch)
     monkeypatch.setattr(loader, "_guard", spy_guard)
-    monkeypatch.setattr(streamer, "_guard", spy_guard)
     try:
         h = x
         for i, blk in enumerate(stream_blocks(shell.blocks, loader)):

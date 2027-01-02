@@ -704,6 +704,10 @@ def test_fused_transfer_entry_guard_drain_and_multistream_clear() -> None:
         host._transfer_batch_to_gpu([wid], [int(dst.data_ptr())], stream=1, keep_alive=(dst,))
 
     guard = host._create_guard(torch.device("cpu"))
+    assert not hasattr(guard, "record_ticket")
+    assert not hasattr(guard, "clear_ticket")
+    assert not hasattr(guard, "collect_pending_tickets")
+
     queries_before = rt._get_fake_stats()["event_queries"]
     ticket_sync = host._transfer_batch_to_gpu(
         [wid], [int(dst.data_ptr())], stream=1, guard=guard, keep_alive=(dst,), synchronize=True
@@ -732,20 +736,62 @@ def test_fused_transfer_entry_guard_drain_and_multistream_clear() -> None:
     assert not guard.has_pending_tickets() and ref_fused() is None
     assert torch.equal(dst_fused, src)
 
-    # Multi-stream clear_ticket frees completed stream 10 immediately while stream 20 stays pending.
-    holder_a, holder_b = _Holder(), _Holder()
-    ref_a, ref_b = weakref.ref(holder_a), weakref.ref(holder_b)
-    guard.record_ticket(10, tk_fused + 100, (holder_a,))
-    guard.record_ticket(20, tk_fused + 101, (holder_b,))
+
+def test_entry_guard_multistream_completion_and_watermark_pruning() -> None:
+    import gc
+    import weakref
+
+    class _Holder:
+        pass
+
+    _, host = _fake_stack()
+    src_a = torch.arange(16, dtype=torch.float32)
+    src_b = src_a + 100.0
+    src_c = src_a + 200.0
+    wid_a, wid_b, wid_c = host._register(src_a), host._register(src_b), host._register(src_c)
+    guard = host._create_guard(torch.device("cpu"))
+
+    # Multi-stream completion: syncing stream 10 via fused synchronize=True frees stream 10's
+    # retained keep_alive immediately while unrelated stream 20 stays pending.
+    holder_a, holder_b, holder_c = _Holder(), _Holder(), _Holder()
+    ref_a, ref_b, ref_c = weakref.ref(holder_a), weakref.ref(holder_b), weakref.ref(holder_c)
+    dst_a, dst_b, dst_c = torch.empty_like(src_a), torch.empty_like(src_b), torch.empty_like(src_c)
+    tk_a = host._transfer_batch_to_gpu(
+        [wid_a], [int(dst_a.data_ptr())], stream=10, guard=guard, keep_alive=(holder_a, dst_a)
+    )
+    tk_b = host._transfer_batch_to_gpu(
+        [wid_b], [int(dst_b.data_ptr())], stream=20, guard=guard, keep_alive=(holder_b, dst_b)
+    )
+    assert tk_b > tk_a > 0
     del holder_a, holder_b
     gc.collect()
     assert ref_a() is not None and ref_b() is not None
-    guard.clear_ticket(10, tk_fused + 100)
+
+    # Completing stream 10 synchronously releases stream 10 only; stream 20 remains retained.
+    assert (
+        host._transfer_batch_to_gpu(
+            [wid_a], [int(dst_a.data_ptr())], stream=10, guard=guard, keep_alive=(dst_a,), synchronize=True
+        )
+        == 0
+    )
     gc.collect()
     assert ref_a() is None and ref_b() is not None and guard.has_pending_tickets()
-    guard.clear_ticket(20, tk_fused + 101)
+
+    # Watermark-based pruning: once tk_b completes on the store, the next fused async transfer
+    # on stream 30 reclaims stream 20's completed retention while keeping stream 30 retained.
+    host._synchronize_ticket(tk_b)
+    tk_c = host._transfer_batch_to_gpu(
+        [wid_c], [int(dst_c.data_ptr())], stream=30, guard=guard, keep_alive=(holder_c, dst_c)
+    )
+    assert tk_c > tk_b
+    del holder_c
     gc.collect()
-    assert ref_b() is None and not guard.has_pending_tickets()
+    assert ref_b() is None and ref_c() is not None and guard.has_pending_tickets()
+
+    guard.drain_tickets()
+    gc.collect()
+    assert ref_c() is None and not guard.has_pending_tickets()
+    assert torch.equal(dst_a, src_a) and torch.equal(dst_b, src_b) and torch.equal(dst_c, src_c)
 
 
 def test_row_store_gather_packed_i64_rejects_overlap_and_misaligned_indices(tmp_path: Path) -> None:

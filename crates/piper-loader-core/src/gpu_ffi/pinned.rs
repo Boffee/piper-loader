@@ -121,12 +121,12 @@ impl PinnedHostRegion {
     }
 
     #[must_use]
-    pub fn get_pointer(&self) -> *const u8 {
+    pub fn as_pointer(&self) -> *const u8 {
         self.pointer
     }
 
     #[must_use]
-    pub fn get_mut_pointer(&mut self) -> *mut u8 {
+    pub fn as_mut_pointer(&mut self) -> *mut u8 {
         self.pointer
     }
 

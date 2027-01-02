@@ -31,7 +31,7 @@ from ._packing import require_nonnegative_int as _require_nonnegative_int
 
 # Upper bound for metadata-only `cpu_validated_slots` reads (e.g. variable-row
 # Trellis `row_offsets`), large enough for >4M int32 rows while blocking OOM DoS.
-_MAX_CPU_VALIDATED_SLOT_BYTES: int = 16 * 1024 * 1024
+_MAX_CPU_VALIDATED_FIELD_BYTES: int = 16 * 1024 * 1024
 
 PIPER_QUANT_METADATA_KEY: str = "piper_quantization"
 PIPER_QUANT_FORMAT_VERSION: int = 3
@@ -311,20 +311,20 @@ class SafetensorsIndex:
 WeightSource = torch.Tensor | FileTensor
 
 
-def _read_limited_cpu_slot(
+def _read_limited_cpu_field(
     source: WeightSource,
     label: str,
     *,
     require_frozen_cpu: bool = False,
 ) -> torch.Tensor:
-    """Read a host metadata slot enforcing `_MAX_CPU_VALIDATED_SLOT_BYTES`."""
-    if source.nbytes > _MAX_CPU_VALIDATED_SLOT_BYTES:
+    """Read a host metadata field enforcing `_MAX_CPU_VALIDATED_FIELD_BYTES`."""
+    if source.nbytes > _MAX_CPU_VALIDATED_FIELD_BYTES:
         raise ValueError(
-            f"Quantized metadata slot {label!r} byte size ({source.nbytes}) exceeds "
-            f"max_bytes limit ({_MAX_CPU_VALIDATED_SLOT_BYTES})."
+            f"Quantized metadata field {label!r} byte size ({source.nbytes}) exceeds "
+            f"max_bytes limit ({_MAX_CPU_VALIDATED_FIELD_BYTES})."
         )
     if isinstance(source, FileTensor):
-        return source.read_cpu(max_bytes=_MAX_CPU_VALIDATED_SLOT_BYTES)
+        return source.read_cpu(max_bytes=_MAX_CPU_VALIDATED_FIELD_BYTES)
     if require_frozen_cpu and (source.device.type != "cpu" or source.requires_grad):
         raise ValueError(f"Host tensor {label!r} must be a frozen CPU tensor.")
     return source.detach().to("cpu").contiguous()
@@ -357,7 +357,7 @@ def _apply_tensor_span(
     return (torch.cat(pieces, dim=0) if pieces else flat.new_empty((0,))).reshape(span.shape)
 
 
-def _apply_slot_span(source: WeightSource, span: SliceSpan) -> WeightSource:
+def _apply_field_span(source: WeightSource, span: SliceSpan) -> WeightSource:
     """Apply a `piper_kernels.weights` slice plan span to a `FileTensor` or CPU `Tensor`."""
     if span is None:
         return source
@@ -469,10 +469,10 @@ class QuantizedWeightSpec:
 
     def _to_meta_cached(self, shared: dict[object, torch.Tensor] | None = None) -> QuantizedWeight:
         with torch.inference_mode(False):
-            meta_slots: dict[str, torch.Tensor] = {}
+            meta_fields: dict[str, torch.Tensor] = {}
             for name, source in self.storage.items():
                 if shared is None:
-                    meta_slots[name] = torch.empty(
+                    meta_fields[name] = torch.empty(
                         tuple(source.shape), dtype=source.dtype, device="meta"
                     )
                 else:
@@ -483,34 +483,34 @@ class QuantizedWeightSpec:
                             tuple(source.shape), dtype=source.dtype, device="meta"
                         )
                         shared[key] = buffer
-                    meta_slots[name] = buffer
-            return self.weight_type.from_storage(meta_slots, dict(self.metadata))
+                    meta_fields[name] = buffer
+            return self.weight_type.from_storage(meta_fields, dict(self.metadata))
 
     def to_meta(self) -> QuantizedWeight:
         """Construct a zero-VRAM, zero-I/O ``meta`` :class:`QuantizedWeight` shell."""
         return self._to_meta_cached()
 
-    def _read_cpu_slots(self) -> dict[str, torch.Tensor] | None:
+    def _read_cpu_fields(self) -> dict[str, torch.Tensor] | None:
         """Read only required `cpu_validated_slots` (e.g. variable-row Trellis `row_offsets`)."""
-        required_slots = self.weight_type.cpu_validated_slots
-        cpu_slots = {
-            name: _read_limited_cpu_slot(self.storage[name], name)
-            for name in required_slots
+        required_fields = self.weight_type.cpu_validated_slots
+        cpu_fields = {
+            name: _read_limited_cpu_field(self.storage[name], name)
+            for name in required_fields
             if name in self.storage
         }
-        return cpu_slots or None
+        return cpu_fields or None
 
-    def _validate_cpu_slots(
-        self, cpu_slots: Mapping[str, torch.Tensor] | None = None
+    def _validate_cpu_fields(
+        self, cpu_fields: Mapping[str, torch.Tensor] | None = None
     ) -> dict[str, torch.Tensor]:
-        """Validate required untrusted host metadata slots via an all-`meta` shell."""
-        resolved = self._read_cpu_slots() if cpu_slots is None else dict(cpu_slots)
+        """Validate required untrusted host metadata fields via an all-`meta` shell."""
+        resolved = self._read_cpu_fields() if cpu_fields is None else dict(cpu_fields)
         if resolved:
             self.to_meta().validate_cpu_slots(resolved)
         return resolved or {}
 
     def read_cpu(self, *, max_bytes: int | None = None) -> QuantizedWeight:
-        """Read all storage slots to CPU, validate CPU metadata slots, and wrap zero-copy."""
+        """Read all storage fields to CPU, validate CPU metadata fields, and wrap zero-copy."""
         limit = None if max_bytes is None else _require_nonnegative_int(max_bytes, "max_bytes")
         total_bytes = sum(source.nbytes for source in self.storage.values())
         if limit is not None and total_bytes > limit:
@@ -519,11 +519,11 @@ class QuantizedWeightSpec:
                 f"max_bytes limit ({limit})."
             )
         with torch.inference_mode(False):
-            cpu_slots = self._validate_cpu_slots()
+            cpu_fields = self._validate_cpu_fields()
             buffers: dict[str, torch.Tensor] = {}
             for name, source in self.storage.items():
-                if name in cpu_slots:
-                    buffers[name] = cpu_slots[name]
+                if name in cpu_fields:
+                    buffers[name] = cpu_fields[name]
                 elif isinstance(source, FileTensor):
                     buffers[name] = source.read_cpu(max_bytes=limit)
                 else:
@@ -546,25 +546,25 @@ class QuantizedWeightSpec:
         with torch.inference_mode(False):
             new_storage: dict[str, WeightSource] = {}
             weight_name = specs[0].weight_type.__name__
-            for name, slot_spec in plan.slots.items():
-                if isinstance(slot_spec, torch.Tensor):
-                    new_storage[name] = slot_spec
-                elif isinstance(slot_spec, ConcatSlotSpan):
+            for name, field_spec in plan.slots.items():
+                if isinstance(field_spec, torch.Tensor):
+                    new_storage[name] = field_spec
+                elif isinstance(field_spec, ConcatSlotSpan):
                     parts: list[WeightSource] = []
-                    for index, span in slot_spec.parts:
+                    for index, span in field_spec.parts:
                         if name not in specs[index].storage:
                             raise RuntimeError(
-                                f"{weight_name} storage plan referenced unknown slot {name!r} on input {index}."
+                                f"{weight_name} storage plan referenced unknown field {name!r} on input {index}."
                             )
-                        parts.append(_apply_slot_span(specs[index].storage[name], span))
-                    new_storage[name] = _cat_weight_sources(parts, shape=slot_spec.shape)
+                        parts.append(_apply_field_span(specs[index].storage[name], span))
+                    new_storage[name] = _cat_weight_sources(parts, shape=field_spec.shape)
                 else:
                     if name not in specs[0].storage:
                         raise RuntimeError(
-                            f"{weight_name} storage plan referenced unknown slot {name!r}."
+                            f"{weight_name} storage plan referenced unknown field {name!r}."
                         )
-                    new_storage[name] = _apply_slot_span(specs[0].storage[name], slot_spec)
-            # Keep all in-memory tensor slots on a consistent device (never mix CPU + CUDA).
+                    new_storage[name] = _apply_field_span(specs[0].storage[name], field_spec)
+            # Keep all in-memory tensor fields on a consistent device (never mix CPU + CUDA).
             if any(
                 isinstance(value, torch.Tensor) and value.device.type == "cpu"
                 for value in new_storage.values()
@@ -582,16 +582,16 @@ class QuantizedWeightSpec:
     def _apply_slice_plan(
         self,
         shell: QuantizedWeight,
-        cpu_slots: dict[str, torch.Tensor] | None,
+        cpu_fields: dict[str, torch.Tensor] | None,
         normalized_dim: int,
         start: int,
         length: int,
     ) -> QuantizedWeightSpec:
         end = start + length
         if normalized_dim == 0:
-            plan = shell.row_slice_plan(start, end, cpu_slots=cpu_slots)
+            plan = shell.row_slice_plan(start, end, cpu_slots=cpu_fields)
         elif normalized_dim == 1:
-            plan = shell.col_slice_plan(start, end, cpu_slots=cpu_slots)
+            plan = shell.col_slice_plan(start, end, cpu_slots=cpu_fields)
         else:
             raise ValueError(
                 f"QuantizedWeightSpec slicing only supports dim 0 or 1; got dim={normalized_dim}."
@@ -608,13 +608,13 @@ class QuantizedWeightSpec:
                 f"QuantizedWeightSpec.narrow() only supports dim 0 or 1; got dim={dim}."
             )
         shell = self.to_meta()
-        cpu_slots = self._read_cpu_slots()
+        cpu_fields = self._read_cpu_fields()
         return self._apply_slice_plan(
-            shell, cpu_slots, normalized_dim, normalized_start, normalized_length
+            shell, cpu_fields, normalized_dim, normalized_start, normalized_length
         )
 
     def split(self, sizes: int | Sequence[int], dim: int = 0) -> tuple[QuantizedWeightSpec, ...]:
-        """Format-agnostic split along `dim=0` or `dim=1`, reading any CPU metadata slot once."""
+        """Format-agnostic split along `dim=0` or `dim=1`, reading any CPU metadata field once."""
         normalized_dim = _normalize_dim(dim, self.ndim)
         if normalized_dim not in (0, 1):
             raise ValueError(
@@ -627,11 +627,11 @@ class QuantizedWeightSpec:
                 f"split sizes sum ({sum(resolved)}) does not match dim {normalized_dim} size ({dim_size})."
             )
         shell = self.to_meta()
-        cpu_slots = self._read_cpu_slots()
+        cpu_fields = self._read_cpu_fields()
         parts: list[QuantizedWeightSpec] = []
         cursor = 0
         for size in resolved:
-            parts.append(self._apply_slice_plan(shell, cpu_slots, normalized_dim, cursor, size))
+            parts.append(self._apply_slice_plan(shell, cpu_fields, normalized_dim, cursor, size))
             cursor += size
         return tuple(parts)
 
@@ -643,8 +643,8 @@ class QuantizedWeightSpec:
         shell = self.to_meta()
         if shell.ndim != 3:
             shell.slot_slice_plans()
-        cpu_slots = self._read_cpu_slots()
-        plans = shell.slot_slice_plans(cpu_slots=cpu_slots)
+        cpu_fields = self._read_cpu_fields()
+        plans = shell.slot_slice_plans(cpu_slots=cpu_fields)
         return tuple(
             QuantizedWeightSpec._materialize_plan((self,), plan, active_type=self.active_type)
             for plan in plans
@@ -708,8 +708,8 @@ class QuantizedWeightSpec:
         if any(spec.weight_type is not specs[0].weight_type for spec in specs[1:]) or invalid_rank:
             plan_callback(shells, dim=normalized_dim)
         with torch.inference_mode(False):
-            cpu_slots = [spec._read_cpu_slots() for spec in specs]
-            plan = plan_callback(shells, dim=normalized_dim, cpu_slots=cpu_slots)
+            cpu_fields = [spec._read_cpu_fields() for spec in specs]
+            plan = plan_callback(shells, dim=normalized_dim, cpu_slots=cpu_fields)
             return cls._materialize_plan(specs, plan, active_type=active_type)
 
     @classmethod

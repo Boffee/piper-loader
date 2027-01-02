@@ -27,7 +27,7 @@ from piper_loader import (
     QuantizedWeightSpec,
     SafetensorsIndex,
 )
-from piper_loader.checkpoint import _MAX_CPU_VALIDATED_SLOT_BYTES as MAX_CPU_VALIDATED_SLOT_BYTES
+from piper_loader.checkpoint import _MAX_CPU_VALIDATED_FIELD_BYTES as MAX_CPU_VALIDATED_FIELD_BYTES
 from tests._helpers import (
     GPU,
     MULTI_GPU,
@@ -343,7 +343,7 @@ def test_quantized_weight_spec_slicing_cpu_parity_all_formats(
     orig_read_cpu = FileTensor.read_cpu
 
     def _spy_read_cpu(self: FileTensor, *, max_bytes: int | None = None) -> torch.Tensor:
-        assert max_bytes == MAX_CPU_VALIDATED_SLOT_BYTES
+        assert max_bytes == MAX_CPU_VALIDATED_FIELD_BYTES
         read_shapes.append(self.shape)
         return orig_read_cpu(self, max_bytes=max_bytes)
 
@@ -794,9 +794,9 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
         with pytest.raises(CheckpointError, match="regular file"):
             SafetensorsIndex.open(fifo)
 
-    # 2. Public QuantizedWeightSpec.narrow()/split() and validate_cpu_slots_if_required() cap
+    # 2. Public QuantizedWeightSpec.narrow()/split() and validate_cpu_fields_if_required() cap
     # oversized `row_offsets` reads on a real ConvRotTrellisTensor before touching disk.
-    rows = (MAX_CPU_VALIDATED_SLOT_BYTES // 4) + 16
+    rows = (MAX_CPU_VALIDATED_FIELD_BYTES // 4) + 16
     slots_meta: list[tuple[str, str, list[int], int]] = [
         ("bitstreams", "U8", [4], 4),
         ("block_scales", "U8", [rows, 1], rows),
@@ -812,7 +812,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
     big_idx = SafetensorsIndex.open(big_st)
     big_st.unlink()  # proves max_bytes triggers before touching disk!
 
-    from piper_loader._quantized import register_quantized, validate_cpu_slots_if_required
+    from piper_loader._quantized import register_quantized, validate_cpu_fields_if_required
 
     spec = QuantizedWeightSpec(
         ConvRotTrellisTensor,
@@ -828,7 +828,7 @@ def test_untrusted_checkpoint_hardening_and_bounded_metadata_reads(tmp_path: Pat
     host = HostStore(rt, max_pinned_bytes=1 << 20, max_pageable_bytes=0)
     reg = register_quantized(host, spec)
     with pytest.raises(ValueError, match="exceeds max_bytes"):
-        validate_cpu_slots_if_required(host, reg)
+        validate_cpu_fields_if_required(host, reg)
 
     spec_3d = QuantizedWeightSpec(
         ConvRotTrellisTensor,

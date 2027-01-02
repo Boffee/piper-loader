@@ -355,11 +355,11 @@ pub(super) fn expand_layout_range(
         }
         SliceLayout::Strided2D {
             offset,
-            chunk_bytes,
+            run_bytes,
             stride_bytes,
-            num_chunks,
+            num_runs,
         } => {
-            let total = chunk_bytes.checked_mul(*num_chunks).ok_or_else(|| {
+            let total = run_bytes.checked_mul(*num_runs).ok_or_else(|| {
                 LoaderError::InvalidArgument("strided layout byte size overflowed".into())
             })?;
             if (require_full && size_bytes != total) || end_byte > total {
@@ -370,13 +370,13 @@ pub(super) fn expand_layout_range(
             if size_bytes == 0 {
                 return Ok(());
             }
-            let first_end = offset.checked_add(*chunk_bytes as u64).ok_or_else(|| {
+            let first_end = offset.checked_add(*run_bytes as u64).ok_or_else(|| {
                 LoaderError::InvalidArgument("strided layout range overflowed".into())
             })?;
-            let last_end = ((*num_chunks - 1) as u64)
+            let last_end = ((*num_runs - 1) as u64)
                 .checked_mul(*stride_bytes)
                 .and_then(|delta| offset.checked_add(delta))
-                .and_then(|base| base.checked_add(*chunk_bytes as u64))
+                .and_then(|base| base.checked_add(*run_bytes as u64))
                 .ok_or_else(|| {
                     LoaderError::InvalidArgument("strided layout end overflowed".into())
                 })?;
@@ -387,15 +387,15 @@ pub(super) fn expand_layout_range(
                     fingerprint.size_bytes
                 )));
             }
-            let (mut remaining, mut chunk_index, mut in_chunk, mut current_destination) = (
+            let (mut remaining, mut run_index, mut in_run, mut current_destination) = (
                 size_bytes,
-                start_byte / *chunk_bytes,
-                start_byte % *chunk_bytes,
+                start_byte / *run_bytes,
+                start_byte % *run_bytes,
                 destination_offset,
             );
             while remaining > 0 {
-                let take = (*chunk_bytes - in_chunk).min(remaining);
-                let file_offset = *offset + (chunk_index as u64) * *stride_bytes + in_chunk as u64;
+                let take = (*run_bytes - in_run).min(remaining);
+                let file_offset = *offset + (run_index as u64) * *stride_bytes + in_run as u64;
                 spans.push(ReadSpan {
                     file_index,
                     offset: file_offset,
@@ -405,8 +405,8 @@ pub(super) fn expand_layout_range(
                 });
                 current_destination += take;
                 remaining -= take;
-                chunk_index += 1;
-                in_chunk = 0;
+                run_index += 1;
+                in_run = 0;
             }
             Ok(())
         }

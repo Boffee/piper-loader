@@ -17,7 +17,7 @@ from ._quantized import (
     build_quantized_metadata_key,
     register_quantized,
     transcode_staged_on_stream,
-    validate_cpu_slots_if_required,
+    validate_cpu_fields_if_required,
 )
 from ._staging import register_source, unregister_entries
 from .checkpoint import CheckpointValue, FileTensor, QuantizedWeightSpec, WeightSource
@@ -261,7 +261,7 @@ class AdapterPlan:
                 if plan.value.entry_id is not None:
                     ids.append(plan.value.entry_id)
                 if plan.value.quantized is not None:
-                    ids.extend(plan.value.quantized.slot_entry_ids)
+                    ids.extend(plan.value.quantized.field_entry_ids)
             for update in plan.updates:
                 if isinstance(update, _PlannedLoRA):
                     ids.extend((update.a_entry_id, update.b_entry_id))
@@ -282,7 +282,7 @@ def _register_parameter_plan(
         if isinstance(source, QuantizedWeightSpec):
             registered = register_quantized(store, source)
             owned_entry_ids.extend(registered.owned_memory_entry_ids)
-            validate_cpu_slots_if_required(store, registered)
+            validate_cpu_fields_if_required(store, registered)
             planned_value = _PlannedValue(strength, source, quantized=registered)
         else:
             planned_value = _PlannedValue(strength, source, entry_id=register_source(store, source, owned_entry_ids))
@@ -436,8 +436,8 @@ def allocate_plan_staging(
             if pv.quantized is not None:
                 raw_bufs, active = allocate_quantized_buffers(pv.quantized, device)
                 value_raw_buffers, value_buffer = raw_bufs, active
-                entry_ids.extend(pv.quantized.slot_entry_ids)
-                buffers.extend(raw_bufs[name] for name in pv.quantized.slot_names)
+                entry_ids.extend(pv.quantized.field_entry_ids)
+                buffers.extend(raw_bufs[name] for name in pv.quantized.field_names)
             else:
                 assert not isinstance(pv.source, QuantizedWeightSpec)
                 assert pv.entry_id is not None

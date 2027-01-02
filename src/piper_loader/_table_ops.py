@@ -16,7 +16,7 @@ from . import _core
 from ._packing import ParameterTarget, align_up, compute_packed_field_offsets
 from ._quantized import build_quantized_metadata_key
 from ._staging import MailboxHandle, enter_device_context, get_current_stream_handle
-from .checkpoint import FileTensor, QuantizedWeightSpec, _read_limited_cpu_slot
+from .checkpoint import FileTensor, QuantizedWeightSpec, _read_limited_cpu_field
 from .host_store import copy_tensor_bytes
 
 _INT32_MAX = (1 << 31) - 1
@@ -169,9 +169,9 @@ def _inspect_quantized_table(
         )
     num_rows = int(spec.shape[0])
     shell = spec.to_meta()
-    cpu_slots = spec._validate_cpu_slots()
-    plan0 = shell.row_slice_plan(0, 1, cpu_slots=cpu_slots or None)
-    plan1 = shell.row_slice_plan(1, 2, cpu_slots=cpu_slots or None) if num_rows >= 2 else None
+    cpu_fields = spec._validate_cpu_fields()
+    plan0 = shell.row_slice_plan(0, 1, cpu_slots=cpu_fields or None)
+    plan1 = shell.row_slice_plan(1, 2, cpu_slots=cpu_fields or None) if num_rows >= 2 else None
     if plan1 is not None and (
         plan1.slots.keys() != plan0.slots.keys() or dict(plan1.metadata) != dict(plan0.metadata)
     ):
@@ -182,18 +182,18 @@ def _inspect_quantized_table(
     fields: list[_QuantizedFieldLayout] = []
     raw_fields: list[_core.FileTensor] = []
     shared: dict[str, torch.Tensor] = {}
-    for slot_name, span0 in plan0.slots.items():
-        if slot_name not in spec.storage:
+    for field_name, span0 in plan0.slots.items():
+        if field_name not in spec.storage:
             raise RuntimeError(
-                f"{spec.weight_type.__name__} row_slice_plan referenced unknown slot {slot_name!r}."
+                f"{spec.weight_type.__name__} row_slice_plan referenced unknown field {field_name!r}."
             )
-        source = spec.storage[slot_name]
+        source = spec.storage[field_name]
         if span0 is None:
-            if plan1 is not None and plan1.slots.get(slot_name) is not None:
+            if plan1 is not None and plan1.slots.get(field_name) is not None:
                 raise ValueError(
-                    f"QuantizedWeightSpec slot {slot_name!r} has non-uniform shared slice plan."
+                    f"QuantizedWeightSpec field {field_name!r} has non-uniform shared slice plan."
                 )
-            shared[slot_name] = _read_limited_cpu_slot(source, slot_name)
+            shared[field_name] = _read_limited_cpu_field(source, field_name)
             continue
         if (
             not isinstance(span0, SlotSpan)
@@ -202,37 +202,38 @@ def _inspect_quantized_table(
             or span0.shape[0] != 1
         ):
             raise ValueError(
-                f"offload_tables only supports fixed-row QuantizedWeightSpec (slot {slot_name!r} is not fixed-row)."
+                f"offload_tables only supports fixed-row QuantizedWeightSpec (field {field_name!r} is not fixed-row)."
             )
-        slot_row_shape = tuple(int(dim) for dim in span0.shape[1:])
-        slot_row_elements = math.prod(slot_row_shape)
-        if plan1 is not None and plan1.slots.get(slot_name) != SlotSpan(
-            slot_row_elements, span0.shape
+        field_row_shape = tuple(int(dim) for dim in span0.shape[1:])
+        field_row_elements = math.prod(field_row_shape)
+        if plan1 is not None and plan1.slots.get(field_name) != SlotSpan(
+            field_row_elements, span0.shape
         ):
             raise ValueError(
-                f"offload_tables only supports fixed-row QuantizedWeightSpec (slot {slot_name!r} has variable stride)."
+                "offload_tables only supports fixed-row QuantizedWeightSpec "
+                f"(field {field_name!r} has variable stride)."
             )
         if not isinstance(source, FileTensor):
             raise ValueError(
-                f"offload_tables requires disk-backed FileTensor for per-row slot {slot_name!r}; "
+                f"offload_tables requires disk-backed FileTensor for per-row field {field_name!r}; "
                 f"got {type(source).__name__}."
             )
-        if tuple(source.shape) != (num_rows, *slot_row_shape):
+        if tuple(source.shape) != (num_rows, *field_row_shape):
             raise ValueError(
-                f"offload_tables only supports fixed-row QuantizedWeightSpec (slot {slot_name!r} shape "
-                f"{tuple(source.shape)} != expected {(num_rows, *slot_row_shape)})."
+                f"offload_tables only supports fixed-row QuantizedWeightSpec (field {field_name!r} shape "
+                f"{tuple(source.shape)} != expected {(num_rows, *field_row_shape)})."
             )
         fields.append(
             _QuantizedFieldLayout(
-                name=slot_name,
+                name=field_name,
                 dtype=source.dtype,
-                row_shape=slot_row_shape,
-                row_bytes=slot_row_elements * source.dtype.itemsize,
+                row_shape=field_row_shape,
+                row_bytes=field_row_elements * source.dtype.itemsize,
             )
         )
         raw_fields.append(source._raw)
     if not fields:
-        raise ValueError("QuantizedWeightSpec must have at least one per-row storage slot.")
+        raise ValueError("QuantizedWeightSpec must have at least one per-row storage field.")
     return fields, raw_fields, shared, dict(plan0.metadata)
 
 

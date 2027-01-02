@@ -97,60 +97,38 @@ def test_host_store_owns_ticket_rings_and_loaders_sync_only_own_tickets(
 
     _run_two(m_a, ldr_a)
     _run_two(m_b, ldr_b)
+    assert ldr_a._guard.has_pending_tickets() and ldr_b._guard.has_pending_tickets()
 
-    synced: list[tuple[int, object]] = []
-    orig_sync = HostStore._synchronize_ticket
-    monkeypatch.setattr(
-        HostStore,
-        "_synchronize_ticket",
-        lambda self, ticket, *, device=None: (
-            synced.append((ticket, device)),
-            orig_sync(self, ticket, device=device),
-        )[1],
-    )
-
-    # Unloading ldr_a syncs only ldr_a's own pending ticket (not ldr_b's higher ticket).
+    # Unloading ldr_a drains only ldr_a's own pending tickets via fused guard.drain_tickets(),
+    # leaving ldr_b's pending tickets untouched.
+    q0 = rt._get_fake_stats()["event_queries"]
     ldr_a.unload()
-    assert len(synced) == 1 and synced[0][0] > 0 and synced[0][1] == torch.device("cpu")
-    tk_a = synced[0][0]
+    q1 = rt._get_fake_stats()["event_queries"]
+    assert not ldr_a._guard.has_pending_tickets() and ldr_b._guard.has_pending_tickets() and q1 > q0
 
-    # Reloading resident-only and unloading again performs zero extra _synchronize_ticket calls.
-    synced.clear()
+    # Reloading resident-only syncs its H2D load inline in 1 fused FFI call (leaving 0 pending
+    # tickets), so unloading again performs zero extra event queries.
     ldr_a.load()
-    assert len(synced) == 1
-    synced.clear()
+    q2 = rt._get_fake_stats()["event_queries"]
+    assert not ldr_a._guard.has_pending_tickets() and q2 > q1
     ldr_a.unload()
-    assert synced == []
+    assert rt._get_fake_stats()["event_queries"] == q2
 
-    # Failed _synchronize_ticket during unload() still tears down GPU state and retains the failed ticket
-    # so subsequent close() retries and drains it cleanly.
-    ldr_b_tickets: list[int] = []
+    # Failed drain during unload() still tears down GPU state and retains ldr_b's pending tickets
+    # so subsequent close() retries and drains them cleanly.
     monkeypatch.setattr(
-        HostStore,
-        "_synchronize_ticket",
-        lambda _self, ticket, *, device=None: (
-            ldr_b_tickets.append(ticket),
-            (_ for _ in ()).throw(RuntimeError("injected synchronize_ticket failure")),
-        )[1],
+        ldr_b._blocks,
+        "_drain_streams",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("injected drain_tickets failure")),
     )
-    with pytest.raises(RuntimeError, match="injected synchronize_ticket failure"):
+    with pytest.raises(RuntimeError, match="injected drain_tickets failure"):
         ldr_b.unload()
-    assert not ldr_b.is_loaded and m_b[0].weight.device.type == "meta"
-    assert len(ldr_b_tickets) == 1 and ldr_b_tickets[0] > tk_a
-
-    synced.clear()
-    monkeypatch.setattr(
-        HostStore,
-        "_synchronize_ticket",
-        lambda self, ticket, *, device=None: (
-            synced.append((ticket, device)),
-            orig_sync(self, ticket, device=device),
-        )[1],
-    )
-    ldr_b.close()
-    assert synced == [(ldr_b_tickets[0], torch.device("cpu"))]
+    assert not ldr_b.is_loaded and m_b[0].weight.device.type == "meta" and ldr_b._guard.has_pending_tickets()
 
     monkeypatch.undo()
+    ldr_b.close()
+    assert not ldr_b._guard.has_pending_tickets() and rt._get_fake_stats()["event_queries"] > q2
+
     ldr_a.close()
     del ldr_a, ldr_b, host
     gc.collect()
@@ -158,32 +136,47 @@ def test_host_store_owns_ticket_rings_and_loaders_sync_only_own_tickets(
     assert st["events_created"] > 0 and st["events_created"] == st["events_destroyed"]
 
 
-def test_failed_adapter_apply_still_tracks_and_drains_stamped_tickets(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Mid-merge exceptions in apply_parameter_plan still record earlier stamped tickets for unload()."""
-    _, host = _fake_host()
+def test_failed_adapter_apply_still_tracks_and_drains_stamped_tickets() -> None:
+    """Mid-merge exceptions leave resident loads already synced and streamed loads tracked for unload()."""
+    rt, host = _fake_host()
     with torch.device("meta"):
         mod = nn.Sequential(nn.Linear(8, 1, bias=False))
     ldr = ModelLoader(mod, {"0.weight": torch.randn(1, 8)}, store=host, device="cpu").load()
 
-    # Valid LoRA A/B shapes (rank 2 -> 4x8) that broadcast-expand (1, 8) inside _validate_update_shape
-    # *after* both A and B tensors are transferred via HostStore.
+    # Resident load uses fused synchronize=True: H2D is already synced before _validate_update_shape raises.
     bad_lora = Adapter({"0.lora_A.weight": torch.randn(2, 8), "0.lora_B.weight": torch.randn(4, 2)})
+    queries_before = rt._get_fake_stats()["event_queries"]
     with pytest.raises(ValueError, match="would expand target shape"):
         ldr.set_adapters([bad_lora], [1.0])
-
-    synced: list[int] = []
-    orig_sync = host._synchronize_ticket
-    monkeypatch.setattr(
-        host,
-        "_synchronize_ticket",
-        lambda ticket, *, device=None: (synced.append(ticket), orig_sync(ticket, device=device))[1],
-    )
-    ldr.unload()
-    assert len(synced) == 1 and synced[0] > 0
-    monkeypatch.undo()
+    assert rt._get_fake_stats()["event_queries"] > queries_before
+    assert not ldr._guard.has_pending_tickets()
     ldr.close()
+
+    # Offloaded block uses fused async guard=self._guard: mid-merge exception after H2D still
+    # retains the stamped ticket on EntryGuard until unload() drains it.
+    with torch.device("meta"):
+        mod_off = nn.Sequential(
+            nn.Linear(8, 1, bias=False), nn.Linear(8, 1, bias=False), nn.Linear(8, 1, bias=False)
+        )
+    ldr_off = ModelLoader(
+        mod_off,
+        {f"{i}.weight": torch.randn(1, 8) for i in range(3)},
+        store=host,
+        device="cpu",
+        offload_blocks=(mod_off[0], mod_off[1], mod_off[2]),
+        num_block_buffers=1,
+    )
+    ldr_off.load(max_vram_bytes=ldr_off.min_vram_bytes)
+    assert ldr_off.is_offloaded and ldr_off.num_resident_blocks == 0
+    ldr_off.set_adapters([bad_lora], [1.0])
+    with pytest.raises(ValueError, match="would expand target shape"), use_block(mod_off[0], ldr_off):
+        pass
+    assert ldr_off._guard.has_pending_tickets()
+    queries_before_unload = rt._get_fake_stats()["event_queries"]
+    ldr_off.unload()
+    assert not ldr_off._guard.has_pending_tickets()
+    assert rt._get_fake_stats()["event_queries"] > queries_before_unload
+    ldr_off.close()
 
 
 def test_register_cached_distinguishes_reopened_and_distinct_files_and_o1_unregister(

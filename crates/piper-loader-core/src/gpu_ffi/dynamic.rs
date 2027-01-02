@@ -84,9 +84,9 @@ unsafe impl Send for DynamicGpuRuntime {}
 unsafe impl Sync for DynamicGpuRuntime {}
 
 impl DynamicGpuRuntime {
-    /// Load CUDA or ROCm/HIP dynamically, preferring whichever runtime is already
-    /// mapped into the current process (e.g. by PyTorch).
-    pub fn load_auto() -> Result<Self> {
+    /// Create a dynamic CUDA or ROCm/HIP runtime, preferring whichever library is
+    /// already mapped into the current process (e.g. by PyTorch).
+    pub fn create_auto() -> Result<Self> {
         if let Ok(rt) = Self::try_load_backend(GpuBackendKind::Cuda, true) {
             return Ok(rt);
         }
@@ -104,14 +104,14 @@ impl DynamicGpuRuntime {
         ))
     }
 
-    /// Explicitly load NVIDIA CUDA (`cudart`) runtime.
-    pub fn load_cuda() -> Result<Self> {
+    /// Explicitly create an NVIDIA CUDA (`cudart`) runtime.
+    pub fn create_cuda() -> Result<Self> {
         Self::try_load_backend(GpuBackendKind::Cuda, true)
             .or_else(|_| Self::try_load_backend(GpuBackendKind::Cuda, false))
     }
 
-    /// Explicitly load AMD ROCm (`amdhip64`) runtime.
-    pub fn load_hip() -> Result<Self> {
+    /// Explicitly create an AMD ROCm (`amdhip64`) runtime.
+    pub fn create_hip() -> Result<Self> {
         Self::try_load_backend(GpuBackendKind::Hip, true)
             .or_else(|_| Self::try_load_backend(GpuBackendKind::Hip, false))
     }

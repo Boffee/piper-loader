@@ -18,7 +18,6 @@ from ._block_stream import (
     build_placeholder_meta,
     collect_block_entry_ids,
     compute_block_streaming_vram_bytes,
-    record_ticket,
     restore_block_meta,
     unwrap_module,
 )
@@ -29,13 +28,12 @@ from ._quantized import (
     compute_tensor_storage_bytes,
     register_quantized,
     transcode_staged_on_stream,
-    validate_cpu_slots_if_required,
+    validate_cpu_fields_if_required,
 )
 from ._staging import (
     EntryGuard,
     StreamPair,
     enter_device_context,
-    is_current_stream_capturing,
     register_source,
     transfer_tensors,
 )
@@ -48,7 +46,6 @@ __all__ = [
     "BoundWeight",
     "EntryGuard",
     "bind_weight",
-    "is_current_stream_capturing",
     "unwrap_module",
 ]
 
@@ -84,9 +81,9 @@ def _build_layout_key(weights: Sequence[BoundWeight]) -> tuple[object, ...]:
             else (
                 q.spec.weight_type,
                 q.resolved_active_type,
-                q.slot_names,
-                q.slot_shapes,
-                q.slot_dtypes,
+                q.field_names,
+                q.field_shapes,
+                q.field_dtypes,
                 build_quantized_metadata_key(q.spec.metadata),
             )
         )
@@ -144,7 +141,7 @@ def bind_weight(
             ph_shape,
             ph_dtype,
             registered.vram_bytes,
-            registered.slot_entry_ids,
+            registered.field_entry_ids,
             owned_memory_entry_ids=registered.owned_memory_entry_ids,
             quantized=registered,
         )
@@ -330,18 +327,6 @@ class BlockLoader:
             with enter_device_context(self.device):
                 torch.cuda.current_stream(self.device).synchronize()
 
-    def _drain_pending_tickets(self) -> None:
-        first_error: BaseException | None = None
-        for stream, ticket in self._guard.collect_pending_tickets():
-            try:
-                self.store._synchronize_ticket(ticket, device=self.device)
-                self._guard.clear_ticket(stream, ticket)
-            except BaseException as error:
-                if first_error is None:
-                    first_error = error
-        if first_error is not None:
-            raise first_error
-
     def _collect_resident_adapter_entry_ids_to_cool(
         self, plan: AdapterPlan, resident_names: Iterable[str], overflow_blocks: Sequence[BlockSpec]
     ) -> list[int]:
@@ -386,7 +371,9 @@ class BlockLoader:
                 all_buffers,
                 device=self.device,
                 stream=stream,
-                on_ticket=lambda ticket, targets: record_ticket(self._guard, stream, ticket, targets),
+                guard=self._guard,
+                keep_alive=all_buffers,
+                synchronize=True,
             )
             for slot in slots:
                 weight = slot.weight
@@ -395,14 +382,13 @@ class BlockLoader:
                     assert slot.base_active is not None
                     slot.active = slot.base_active
                     if weight.quantized is not None:
-                        raw_map = dict(zip(weight.quantized.slot_names, slot.raw_buffers, strict=True))
+                        raw_map = dict(zip(weight.quantized.field_names, slot.raw_buffers, strict=True))
                         transcode_staged_on_stream(weight.quantized, raw_map, slot.base_active)
                 if parameter_plan is not None:
                     slot.active = apply_staged_plan(
                         slot.active, parameter_plan, staged_by_name[weight.full_name], device=self.device
                     )
                 set_targets(weight.targets, slot.active)
-            self._drain_pending_tickets()
             self._synchronize_compute_stream()
             cool_ids = base_entry_ids + self._collect_resident_adapter_entry_ids_to_cool(
                 plan, (s.weight.full_name for s in slots), overflow_blocks
@@ -459,12 +445,12 @@ class BlockLoader:
 
     # --- Step-boundary load, resize, adapter refresh, and teardown ----------
 
-    def validate_all_cpu_slots(self) -> None:
+    def validate_all_cpu_fields(self) -> None:
         all_blocks = ([self._resident_block] if self._resident_block is not None else []) + list(self._offload_blocks)
         for block in all_blocks:
             for weight in block.weights:
                 if weight.quantized is not None:
-                    validate_cpu_slots_if_required(self.store, weight.quantized)
+                    validate_cpu_fields_if_required(self.store, weight.quantized)
 
     def load(self, num_resident: int, *, plan: AdapterPlan) -> None:
         overflow = self._offload_blocks[num_resident:]
@@ -504,7 +490,7 @@ class BlockLoader:
 
     def _drain_streams(self, *, invalidate_buffers: bool = False) -> None:
         self._streams.synchronize_all()
-        self._drain_pending_tickets()
+        self._guard.drain_tickets()
         if invalidate_buffers and (pool := self.stream_pool) is not None:
             pool.invalidate_idle_buffers(clear_readers=True)
 
@@ -612,7 +598,7 @@ class BlockLoader:
             if pool is not None:
                 if pool.has_open_mailbox:
                     pool.close_mailbox()
-                    self._drain_pending_tickets()
+                    self._guard.drain_tickets()
                 else:
                     self._drain_streams(invalidate_buffers=True)
             closed_ok = True

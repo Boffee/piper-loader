@@ -98,7 +98,7 @@ impl StateChunk {
     #[inline]
     pub(super) fn get_pointer(&self) -> *const u8 {
         match self.memory.as_ref().expect("live StateChunk") {
-            ChunkMemory::Pinned(region) => region.get_pointer(),
+            ChunkMemory::Pinned(region) => region.as_pointer(),
             ChunkMemory::Pageable(region) => region.as_pointer(),
         }
     }
@@ -106,7 +106,7 @@ impl StateChunk {
     #[inline]
     fn get_mut_pointer(&mut self) -> *mut u8 {
         match self.memory.as_mut().expect("live StateChunk") {
-            ChunkMemory::Pinned(region) => region.get_mut_pointer(),
+            ChunkMemory::Pinned(region) => region.as_mut_pointer(),
             ChunkMemory::Pageable(region) => region.as_mut_pointer(),
         }
     }

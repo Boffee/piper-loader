@@ -110,15 +110,15 @@ fn pinned_host_region_hip_allocates_zeroed_coherent_mapped_and_frees_on_device()
         .allocate_pinned_host(8192)
         .expect("allocate hip");
     let page = crate::host_memory::get_os_page_bytes().max(4096);
-    assert_eq!(region.get_pointer() as usize % page, 0);
+    assert_eq!(region.as_pointer() as usize % page, 0);
     assert_eq!(
         region.mapped_device_pointer(),
-        Some(region.get_pointer() as u64)
+        Some(region.as_pointer() as u64)
     );
     assert_eq!(hip.stats().live_mapped_allocations, 1);
     assert_eq!(hip.stats().registered_regions, 0);
     // SAFETY: `region` owns a live `size_bytes()` allocation that must be zero-initialized.
-    let bytes = unsafe { std::slice::from_raw_parts(region.get_pointer(), region.size_bytes()) };
+    let bytes = unsafe { std::slice::from_raw_parts(region.as_pointer(), region.size_bytes()) };
     assert!(bytes.iter().all(|&b| b == 0));
 
     hip.set_device(0).expect("set device 0");
@@ -168,7 +168,7 @@ fn pinned_host_region_hip_fallbacks_and_non_uva_handling() {
             .clone()
             .allocate_pinned_host(4096)
             .expect("fallback align");
-        assert_eq!(region.get_pointer() as usize % page, 0);
+        assert_eq!(region.as_pointer() as usize % page, 0);
         assert_eq!(region.mapped_device_pointer(), None);
         assert_eq!(hip.stats().live_mapped_allocations, 0);
         assert_eq!(hip.stats().mapped_frees, 1);
@@ -198,7 +198,7 @@ fn pinned_host_region_hip_no_double_free_on_free_mapped_failure() {
     hip.set_device(0).expect("set device 0");
     hip.set_mapped_host_fault(MappedHostFault::FailFree);
     assert!(matches!(region.close(), Err(LoaderError::Gpu(_))));
-    assert!(region.get_pointer().is_null());
+    assert!(region.as_pointer().is_null());
     assert_eq!(region.size_bytes(), 0);
     assert_eq!(hip.last_free_mapped_device(), 1);
     assert_eq!(hip.get_device().expect("restored device"), 0);
@@ -231,16 +231,16 @@ fn pinned_host_region_os_registration_errors_and_device_restore() {
         .clone()
         .allocate_pinned_host(8192)
         .expect("allocate on device 1");
-    assert_eq!(region.get_pointer() as usize % 4096, 0);
+    assert_eq!(region.as_pointer() as usize % 4096, 0);
     assert_eq!(
         region.mapped_device_pointer(),
-        Some(region.get_pointer() as u64)
+        Some(region.as_pointer() as u64)
     );
     assert_eq!(gpu.stats().registered_regions, 1);
     // SAFETY: `region` owns a live `size_bytes()` allocation uniquely borrowed here.
     unsafe {
-        std::ptr::write_bytes(region.get_mut_pointer(), 0xAB, region.size_bytes());
-        assert_eq!(*region.get_pointer(), 0xAB);
+        std::ptr::write_bytes(region.as_mut_pointer(), 0xAB, region.size_bytes());
+        assert_eq!(*region.as_pointer(), 0xAB);
     }
 
     gpu.set_device(0).expect("set device 0");
@@ -262,7 +262,7 @@ fn pinned_host_region_retains_mapping_on_unregister_failure() {
     let mut region_fail = gpu.clone().allocate_pinned_host(4096).expect("allocate");
     gpu.set_fail_host_unregister(true);
     assert!(matches!(region_fail.close(), Err(LoaderError::Gpu(_))));
-    assert!(region_fail.get_pointer().is_null());
+    assert!(region_fail.as_pointer().is_null());
     assert_eq!(region_fail.size_bytes(), 0);
     gpu.set_fail_host_unregister(false);
     drop(region_fail);

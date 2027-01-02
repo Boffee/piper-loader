@@ -70,6 +70,7 @@ deps = [
     "py_host_store",
     "py_packing",
     "py_slices",
+    "py_staging",
     "py_tables",
 ]
 

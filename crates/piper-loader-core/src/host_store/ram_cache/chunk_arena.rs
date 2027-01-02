@@ -172,13 +172,13 @@ impl Chunk {
     fn get_pointer_at(&self, offset: usize) -> *const u8 {
         debug_assert!(offset <= self.region.size_bytes());
         // SAFETY: All `ChunkSpan` offsets are allocated within `[0, self.region.size_bytes())`.
-        unsafe { self.region.get_pointer().add(offset) }
+        unsafe { self.region.as_pointer().add(offset) }
     }
 
     fn get_mut_pointer_at(&mut self, offset: usize) -> *mut u8 {
         debug_assert!(offset <= self.region.size_bytes());
         // SAFETY: All `ChunkSpan` offsets are allocated within `[0, self.region.size_bytes())`.
-        unsafe { self.region.get_mut_pointer().add(offset) }
+        unsafe { self.region.as_mut_pointer().add(offset) }
     }
 
     fn get_mapped_device_pointer_at(&self, offset: usize) -> Option<u64> {

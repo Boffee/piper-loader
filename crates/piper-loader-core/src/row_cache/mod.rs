@@ -9,7 +9,7 @@ use std::hash::BuildHasher;
 use crate::error::{LoaderError, Result};
 
 /// Bucket sentinel (`0` = empty; occupied buckets store `slot + 1` in `1..=u32::MAX - 1`),
-/// allowing all backing arrays (`slab`, `keys`, `frequencies`, `buckets`, `ghost`) to be
+/// allowing all backing arrays (`payload`, `keys`, `frequencies`, `buckets`, `ghost`) to be
 /// demand-zero allocated via `alloc_zeroed` with zero upfront page-fault stall.
 const EMPTY_SLOT: u32 = 0;
 const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
@@ -147,7 +147,7 @@ fn try_deque(capacity: usize, label: &str) -> Result<VecDeque<u32>> {
 }
 
 struct RowCacheStorage {
-    bytes: Vec<u8>,
+    payload: Vec<u8>,
     keys: Vec<u64>,
     frequencies: Vec<u8>,
     buckets: Vec<u32>,
@@ -174,7 +174,7 @@ impl RowCacheStorage {
                 LoaderError::InvalidArgument("row cache ghost size overflowed".into())
             })?;
         Ok(Self {
-            bytes: try_zeroed_vec(data_bytes, "bytes")?,
+            payload: try_zeroed_vec(data_bytes, "payload")?,
             keys: try_zeroed_vec(capacity, "keys")?,
             frequencies: try_zeroed_vec(capacity, "frequencies")?,
             buckets: try_zeroed_vec(num_buckets, "index")?,
@@ -470,7 +470,7 @@ impl S3FifoRowCache {
             storage.frequencies[s] = (storage.frequencies[s] + 1).min(3);
             let offset = s * self.row_bytes;
             self.hits += 1;
-            Some(&storage.bytes[offset..offset + self.row_bytes])
+            Some(&storage.payload[offset..offset + self.row_bytes])
         } else {
             self.misses += 1;
             None
@@ -554,7 +554,7 @@ impl S3FifoRowCache {
         let offset = s * guard.0.row_bytes;
         let row_bytes = guard.0.row_bytes;
         let storage = guard.0.storage.as_mut().expect("storage initialized");
-        fill(&mut storage.bytes[offset..offset + row_bytes]);
+        fill(&mut storage.payload[offset..offset + row_bytes]);
         storage.keys[s] = key;
         storage.frequencies[s] = 0;
         storage.insert_bucket(key, slot, guard.0.hash_seed);

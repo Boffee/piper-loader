@@ -79,7 +79,7 @@ class _StreamBuffer:
     raw_pointers: tuple[int, ...]
     base_active_tensors: tuple[torch.Tensor, ...]
     active_tensors: list[torch.Tensor]
-    raw_slab: torch.Tensor | None
+    raw_buffer: torch.Tensor | None
     raw_spans: tuple[tuple[int, int], ...]
     current_key: tuple[int, int] | None = None
     in_use: bool = False
@@ -111,19 +111,19 @@ def allocate_base_weight(
 ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
     if weight.quantized is not None:
         raw_map, active = allocate_quantized_buffers(weight.quantized, device)
-        return tuple(raw_map[name] for name in weight.quantized.slot_names), active
+        return tuple(raw_map[name] for name in weight.quantized.field_names), active
     if weight.is_meta:
         return (), torch.empty(weight.shape, dtype=weight.dtype, device="meta")
     buffer = torch.empty(weight.shape, dtype=weight.dtype, device=device)
     return (buffer,), buffer
 
 
-def compute_block_slab_bytes(weights: Sequence[BoundWeight]) -> int:
-    """Return the 64B-aligned contiguous raw staging slab byte size for `weights`."""
+def compute_block_buffer_bytes(weights: Sequence[BoundWeight]) -> int:
+    """Return the 64B-aligned contiguous raw staging buffer byte size for `weights`."""
     cursor = 0
     for weight in weights:
         if weight.quantized is not None:
-            for shape, dtype in zip(weight.quantized.slot_shapes, weight.quantized.slot_dtypes, strict=True):
+            for shape, dtype in zip(weight.quantized.field_shapes, weight.quantized.field_dtypes, strict=True):
                 if (nbytes := math.prod(shape) * dtype.itemsize) > 0:
                     cursor = align_up(cursor + nbytes, FIELD_ALIGNMENT)
         elif not weight.is_meta and (nbytes := math.prod(weight.shape) * weight.dtype.itemsize) > 0:
@@ -132,16 +132,16 @@ def compute_block_slab_bytes(weights: Sequence[BoundWeight]) -> int:
 
 
 def compute_block_streaming_vram_bytes(weights: Sequence[BoundWeight]) -> int:
-    """Return exact streaming buffer VRAM bytes: 64B-aligned `raw_slab` + separate transcode active targets."""
+    """Return exact streaming buffer VRAM bytes: 64B-aligned `raw_buffer` + separate transcode active targets."""
     extra_active_bytes = 0
     for weight in weights:
         if weight.quantized is not None:
             raw_bytes = sum(
                 math.prod(shape) * dtype.itemsize
-                for shape, dtype in zip(weight.quantized.slot_shapes, weight.quantized.slot_dtypes, strict=True)
+                for shape, dtype in zip(weight.quantized.field_shapes, weight.quantized.field_dtypes, strict=True)
             )
             extra_active_bytes += max(0, weight.vram_bytes - raw_bytes)
-    return compute_block_slab_bytes(weights) + extra_active_bytes
+    return compute_block_buffer_bytes(weights) + extra_active_bytes
 
 
 def collect_block_entry_ids(block: BlockSpec, plan: AdapterPlan) -> list[int]:
@@ -158,13 +158,6 @@ def collect_block_entry_ids(block: BlockSpec, plan: AdapterPlan) -> list[int]:
     return list(dict.fromkeys(entry_ids))
 
 
-def record_ticket(
-    guard: EntryGuard, stream: int, ticket: int, keep_alive: Sequence[object] | None = None
-) -> None:
-    if ticket != 0:
-        guard.record_ticket(stream, ticket, keep_alive)
-
-
 def _allocate_stream_buffer(block: BlockSpec, device: torch.device) -> _StreamBuffer:
     raw_by_weight: list[tuple[torch.Tensor, ...]] = []
     flat_raw_buffers: list[torch.Tensor] = []
@@ -172,41 +165,43 @@ def _allocate_stream_buffer(block: BlockSpec, device: torch.device) -> _StreamBu
     raw_spans: list[tuple[int, int]] = []
     base_active_tensors: list[torch.Tensor] = []
     active_tensors: list[torch.Tensor] = []
-    total_slab_bytes = compute_block_slab_bytes(block.weights)
+    total_buffer_bytes = compute_block_buffer_bytes(block.weights)
     with torch.inference_mode(False):
         allocate = torch.zeros if device.type == "cpu" else torch.empty
-        raw_slab = allocate((total_slab_bytes,), dtype=torch.uint8, device=device) if total_slab_bytes > 0 else None
+        raw_buffer = (
+            allocate((total_buffer_bytes,), dtype=torch.uint8, device=device) if total_buffer_bytes > 0 else None
+        )
         cursor = 0
 
-        def _view_from_slab(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        def _view_from_buffer(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
             nonlocal cursor
             nbytes = math.prod(shape) * dtype.itemsize
             if nbytes == 0:
                 raw_spans.append((cursor, 0))
                 return torch.empty(shape, dtype=dtype, device=device)
-            assert raw_slab is not None
+            assert raw_buffer is not None
             offset = cursor
             cursor = align_up(offset + nbytes, FIELD_ALIGNMENT)
             raw_spans.append((offset, nbytes))
-            return raw_slab[offset : offset + nbytes].view(dtype).reshape(shape)
+            return raw_buffer[offset : offset + nbytes].view(dtype).reshape(shape)
 
         for weight in block.weights:
             if weight.quantized is not None:
                 raw_map = {
-                    name: _view_from_slab(shape, dtype)
+                    name: _view_from_buffer(shape, dtype)
                     for name, shape, dtype in zip(
-                        weight.quantized.slot_names,
-                        weight.quantized.slot_shapes,
-                        weight.quantized.slot_dtypes,
+                        weight.quantized.field_names,
+                        weight.quantized.field_shapes,
+                        weight.quantized.field_dtypes,
                         strict=True,
                     )
                 }
-                raws = tuple(raw_map[name] for name in weight.quantized.slot_names)
+                raws = tuple(raw_map[name] for name in weight.quantized.field_names)
                 active = build_quantized_active(weight.quantized, raw_map, device)
             elif weight.is_meta:
                 raws, active = (), torch.empty(weight.shape, dtype=weight.dtype, device="meta")
             else:
-                view = _view_from_slab(weight.shape, weight.dtype)
+                view = _view_from_buffer(weight.shape, weight.dtype)
                 raws, active = (view,), view
             raw_by_weight.append(raws)
             flat_raw_buffers.extend(raws)
@@ -224,7 +219,7 @@ def _allocate_stream_buffer(block: BlockSpec, device: torch.device) -> _StreamBu
         tuple(raw_pointers),
         tuple(base_active_tensors),
         active_tensors,
-        raw_slab,
+        raw_buffer,
         tuple(raw_spans),
         ready_event=ready_event,
         reader_event=reader_event,
@@ -372,10 +367,10 @@ class BlockStreamPool:
         keep_alive: list[object] = [
             self._guard,
             *(
-                buf.raw_slab
+                buf.raw_buffer
                 for bufs in self._buffers_by_layout.values()
                 for buf in bufs
-                if buf.raw_slab is not None
+                if buf.raw_buffer is not None
             ),
         ]
         mailbox.register_keep_alive(keep_alive)
@@ -383,14 +378,14 @@ class BlockStreamPool:
         block_stages: dict[int, SegmentedStage] = {}
         for block in self._overflow:
             sample_buf = self._buffers_by_layout[block.layout_key][0]
-            if sample_buf.raw_slab is None:
+            if sample_buf.raw_buffer is None:
                 continue
             base_ids, _, _ = _build_stage_batch(block, sample_buf, plan)
             spans = tuple(
                 (eid, off, sz)
                 for eid, (off, sz) in zip(base_ids, sample_buf.raw_spans, strict=True)
             )
-            stage = mailbox.register_segmented_stage(spans, int(sample_buf.raw_slab.numel()), segment_bytes)
+            stage = mailbox.register_segmented_stage(spans, int(sample_buf.raw_buffer.numel()), segment_bytes)
             if stage is not None:
                 block_stages[block.block_id] = stage
 
@@ -408,11 +403,11 @@ class BlockStreamPool:
             self._active_plan = plan
         if not self.can_use_mailbox or self.has_open_mailbox:
             return
-        max_slab = max(
-            (compute_block_slab_bytes(b.weights) for b in self._overflow),
+        max_buffer = max(
+            (compute_block_buffer_bytes(b.weights) for b in self._overflow),
             default=_BLOCK_MAILBOX_SEGMENT_BYTES,
         )
-        seg_bytes = align_up(min(_BLOCK_MAILBOX_SEGMENT_BYTES, max(64, max_slab)), 64)
+        seg_bytes = align_up(min(_BLOCK_MAILBOX_SEGMENT_BYTES, max(64, max_buffer)), 64)
         self._mailbox_segment_bytes = seg_bytes
         mailbox = MailboxHandle(
             self.store.runtime,
@@ -494,8 +489,8 @@ class BlockStreamPool:
     ) -> None:
         mailbox = require_open_mailbox(self._mailbox, "offloaded ModelLoader capture")
         with self._enter_copy_context(stream):
-            if buffer.raw_slab is not None and (block_stage := self._block_stages.get(block.block_id)) is not None:
-                mailbox.fetch_segmented_stage(block_stage, buffer.raw_slab)
+            if buffer.raw_buffer is not None and (block_stage := self._block_stages.get(block.block_id)) is not None:
+                mailbox.fetch_segmented_stage(block_stage, buffer.raw_buffer)
             for eid, buf in zip(adapter_entry_ids, adapter_buffers, strict=True):
                 if int(buf.nbytes) > 0:
                     mailbox.fetch_segmented_stage(
@@ -605,7 +600,7 @@ class BlockStreamPool:
                     base_active = buffer.base_active_tensors[index]
                     buffer.active_tensors[index] = base_active
                     if weight.quantized is not None:
-                        raw_map = dict(zip(weight.quantized.slot_names, buffer.raw_by_weight[index], strict=True))
+                        raw_map = dict(zip(weight.quantized.field_names, buffer.raw_by_weight[index], strict=True))
                         transcode_staged_on_stream(weight.quantized, raw_map, base_active)
                 if (staged_plan := staged_plans.get(index)) is not None:
                     target = buffer.base_active_tensors[index] if index in prestaged else buffer.active_tensors[index]
@@ -651,10 +646,11 @@ class BlockStreamPool:
                     (*base_ptrs, *(int(b.data_ptr()) for b in adapter_bufs)) if adapter_bufs else base_ptrs
                 )
                 keep_targets: Sequence[object] = (
-                    (buffer.raw_slab, *adapter_bufs) if buffer.raw_slab is not None else all_bufs
+                    (buffer.raw_buffer, *adapter_bufs) if buffer.raw_buffer is not None else all_bufs
                 )
                 # Single atomic FFI batch for base + adapter entries: in `pinned_only=True` mode,
-                # Rust verifies every entry is pinned under one lock before issuing any DMA copy.
+                # Rust verifies every entry is pinned under one lock before issuing any DMA copy,
+                # and atomically records `(stream, ticket, keep_targets)` onto `self._guard`.
                 ticket = transfer_tensors(
                     self.store,
                     all_ids,
@@ -662,8 +658,9 @@ class BlockStreamPool:
                     device=self.device,
                     stream=copy_stream_handle,
                     pointers=all_ptrs,
+                    guard=self._guard,
+                    keep_alive=keep_targets,
                     pinned_only=pinned_only,
-                    on_ticket=lambda t, _targets: record_ticket(self._guard, copy_stream_handle, t, keep_targets),
                 )
                 if ticket is None:
                     buffer.current_key = restore_key

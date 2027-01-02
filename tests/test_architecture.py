@@ -1439,7 +1439,7 @@ _MUTABLE_LITERAL_NODES = (ast.Dict, ast.List, ast.Set, ast.ListComp, ast.DictCom
 
 _RAII_HINT = "use Rust RAII guards in src/guards.rs for unclosed teardown"
 _ATTR_HOOK_HINT = "use explicit fields/methods; dynamic attribute hooks are banned"
-_CTYPES_HINT = "keep ctypes raw-pointer operations inside Tier-1 Python components"
+_CTYPES_HINT = "raw-pointer operations belong in Rust FFI (src/*.rs); ctypes is banned in src/piper_loader/"
 _MODULE_STATE_HINT = "keep mutable state instance-owned; wrap constants in MappingProxyType/frozenset/tuple"
 
 
@@ -1484,17 +1484,19 @@ def _check_module_level_state(rel: str, tree: ast.Module, violations: list[str])
             )
 
 
-def _check_piper_structural_guardrails(rel: str, source: str, *, allow_ctypes: bool) -> list[str]:
-    """Check Piper-specific structural invariants not covered by Ruff (RAII, ctypes boundary, module state)."""
+def _check_piper_structural_guardrails(rel: str, source: str) -> list[str]:
+    """Check Piper-specific structural invariants not covered by Ruff (RAII, zero-ctypes, module state)."""
     violations: list[str] = []
     tree = ast.parse(source, filename=rel)
     _check_module_level_state(rel, tree, violations)
     for node in ast.walk(tree):
-        if not allow_ctypes and (
+        if (
             (isinstance(node, ast.Import) and any(a.name.split(".", 1)[0] == "ctypes" for a in node.names))
             or (isinstance(node, ast.ImportFrom) and (node.module or "").split(".", 1)[0] == "ctypes")
         ):
-            violations.append(_fmt_guardrail(rel, node.lineno, "forbidden ctypes import outside Tier-1", _CTYPES_HINT))
+            violations.append(
+                _fmt_guardrail(rel, node.lineno, "forbidden ctypes import in src/piper_loader/", _CTYPES_HINT)
+            )
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _FORBIDDEN_DUNDERS:
             hint = _RAII_HINT if node.name == "__del__" else _ATTR_HOOK_HINT
             violations.append(_fmt_guardrail(rel, node.lineno, f"forbidden dunder method {node.name!r}", hint))
@@ -1507,7 +1509,7 @@ def _check_piper_structural_guardrails(rel: str, source: str, *, allow_ctypes: b
 
 
 def test_src_piper_structural_guardrails() -> None:
-    """Enforce Piper-specific `__del__`, `ctypes` boundary, dynamic attr hook, and module-state guardrails."""
+    """Enforce Piper-specific `__del__`, zero-`ctypes`, dynamic attr hook, and module-state guardrails."""
     # `@dataclass(slots=True)`, `__slots__`, and `@cached_property` are permitted in `src/piper_loader/`.
     clean_sample = (
         "from dataclasses import dataclass\n"
@@ -1523,8 +1525,7 @@ def test_src_piper_structural_guardrails() -> None:
         "    def doubled(self) -> int:\n"
         "        return self.x * 2\n"
     )
-    assert _check_piper_structural_guardrails("<clean>", clean_sample, allow_ctypes=False) == []
-    assert _check_piper_structural_guardrails("<tier1>", "import ctypes\n", allow_ctypes=True) == []
+    assert _check_piper_structural_guardrails("<clean>", clean_sample) == []
 
     bad_samples: list[tuple[str, str]] = [
         ("class C:\n    def __del__(self): pass\n", "src/guards.rs"),
@@ -1534,25 +1535,20 @@ def test_src_piper_structural_guardrails() -> None:
         ("def f(x): setattr(x, 'a', 1)\n", "dynamic attribute hooks"),
         ("def f(x): delattr(x, 'a')\n", "dynamic attribute hooks"),
         ("def f(x): object.__delattr__(x, 'a')\n", "dynamic attribute hooks"),
-        ("import ctypes\n", "Tier-1"),
-        ("from ctypes import memmove\n", "Tier-1"),
+        ("import ctypes\n", "ctypes is banned"),
+        ("from ctypes import memmove\n", "ctypes is banned"),
         ("_BAD_LIST = []\n", "MappingProxyType"),
         ("_BAD_DICT = {}\n", "MappingProxyType"),
         ("import itertools\n_BAD_CNT = itertools.count(1)\n", "MappingProxyType"),
     ]
     for sample, expected_hint in bad_samples:
-        found = _check_piper_structural_guardrails("<bad>", sample, allow_ctypes=False)
+        found = _check_piper_structural_guardrails("<bad>", sample)
         assert found, f"Expected violation for: {sample!r}"
         assert any(expected_hint in msg for msg in found), f"Expected hint {expected_hint!r} in {found}"
 
-    analysis = check_architecture.analyze_architecture(REPO_ROOT)
     violations: list[str] = []
     for path in sorted((*PKG_DIR.rglob("*.py"), *PKG_DIR.rglob("*.pyi"))):
         rel = path.relative_to(REPO_ROOT).as_posix()
-        owner = analysis.file_to_comp.get(rel)
-        is_tier1 = owner is not None and analysis.manifest.components[owner].tier == 1
-        violations.extend(
-            _check_piper_structural_guardrails(rel, path.read_text(encoding="utf-8"), allow_ctypes=is_tier1)
-        )
+        violations.extend(_check_piper_structural_guardrails(rel, path.read_text(encoding="utf-8")))
 
     assert not violations, "Piper structural guardrail violations:\n" + "\n".join(violations)

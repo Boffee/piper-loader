@@ -295,7 +295,7 @@ class StateCache:
             synchronize_if_live_cuda(self.device, state.device_buffer)
 
     def _validate_host_save_capacity(self, entry_ids: Sequence[int]) -> None:
-        existing = frozenset(self._state_map.collect_live_ids()) if self._state_map.num_entries else frozenset()
+        existing = frozenset(self._state_map.live_ids()) if self._state_map.num_entries else frozenset()
         new_count = len({entry_id for entry_id in entry_ids if entry_id not in existing})
         if self._state_map.num_entries + new_count > self._max_host_entries:
             raise RuntimeError(
@@ -340,7 +340,7 @@ class StateCache:
         """Stream all preserved host entries into `device_buffer`, clearing host state only on success."""
         if not _is_live_tensor(device_buffer):
             return
-        live_ids = self._state_map.collect_live_ids()
+        live_ids = self._state_map.live_ids()
         if not live_ids:
             return
         stride_bytes = self._layout.entry_bytes

@@ -234,7 +234,12 @@ impl PyHostStore {
             return result.map_err(to_python_error);
         }
         match (result, post_sync) {
-            (Ok(Some(_)), Some(Ok(()))) => Ok(Some(0)),
+            (Ok(Some(ticket)), Some(Ok(()))) => {
+                if let Some(entry_guard) = guard {
+                    entry_guard.clear_completed_stream(stream as u64, ticket);
+                }
+                Ok(Some(0))
+            }
             (Ok(Some(ticket)), Some(Err(sync_error))) => {
                 // Tier-1 leak-over-UAF: H2D DMA was submitted with `ticket`, so either anchor it
                 // atomically on `guard` or leak backing + destinations before returning the error.
@@ -379,8 +384,8 @@ impl StreamPending {
         }
     }
 
-    fn drain_all(self, output: &mut Vec<Py<PyAny>>) {
-        for (_, objects) in self.retained {
+    fn drain_all(&mut self, output: &mut Vec<Py<PyAny>>) {
+        for (_, objects) in std::mem::take(&mut self.retained) {
             output.extend(objects);
         }
     }
@@ -419,6 +424,25 @@ impl PyEntryGuard {
         Ok(())
     }
 
+    fn prune_watermark_locked(
+        streams: &mut HashMap<u64, StreamPending>,
+        watermark: u64,
+        dropped: &mut Vec<Py<PyAny>>,
+    ) {
+        if watermark == 0 {
+            return;
+        }
+        streams.retain(|_, pending| {
+            if pending.max_ticket <= watermark {
+                pending.drain_all(dropped);
+                false
+            } else {
+                pending.prune_up_to(watermark, dropped);
+                true
+            }
+        });
+    }
+
     fn record_ticket_inner(&self, stream: u64, ticket: u64, keep_alive: Option<Vec<Py<PyAny>>>) {
         if ticket == 0 {
             return;
@@ -427,11 +451,7 @@ impl PyEntryGuard {
         let mut dropped: Vec<Py<PyAny>> = Vec::new();
         {
             let mut state = self.state.lock();
-            if watermark > 0 {
-                for pending in state.streams.values_mut() {
-                    pending.prune_up_to(watermark, &mut dropped);
-                }
-            }
+            Self::prune_watermark_locked(&mut state.streams, watermark, &mut dropped);
             let entry = state.streams.entry(stream).or_default();
             if ticket > entry.max_ticket {
                 entry.max_ticket = ticket;
@@ -451,6 +471,20 @@ impl PyEntryGuard {
         drop(dropped);
     }
 
+    fn clear_completed_stream(&self, stream: u64, ticket: u64) {
+        if ticket == 0 {
+            return;
+        }
+        let watermark = self.store.get_completed_watermark(self.device_id);
+        let mut dropped: Vec<Py<PyAny>> = Vec::new();
+        {
+            let mut state = self.state.lock();
+            Self::clear_stream_up_to(&mut state.streams, stream, ticket, &mut dropped);
+            Self::prune_watermark_locked(&mut state.streams, watermark, &mut dropped);
+        }
+        drop(dropped);
+    }
+
     fn clear_stream_up_to(
         streams: &mut HashMap<u64, StreamPending>,
         stream: u64,
@@ -461,7 +495,7 @@ impl PyEntryGuard {
             .get(&stream)
             .is_some_and(|pending| pending.max_ticket <= ticket);
         if remove_stream {
-            if let Some(pending) = streams.remove(&stream) {
+            if let Some(mut pending) = streams.remove(&stream) {
                 pending.drain_all(dropped);
             }
         } else if let Some(pending) = streams.get_mut(&stream) {
@@ -537,7 +571,7 @@ impl Drop for PyEntryGuard {
             let mut state = self.state.lock();
             let mut tickets = Vec::with_capacity(state.streams.len());
             let mut retained = Vec::new();
-            for (_, pending) in state.streams.drain() {
+            for (_, mut pending) in state.streams.drain() {
                 tickets.push(pending.max_ticket);
                 pending.drain_all(&mut retained);
             }
@@ -658,7 +692,7 @@ impl PyEntryGuard {
             let had = !state.owned_ids.is_empty() || !state.streams.is_empty();
             state.owned_ids.clear();
             let mut retained = Vec::new();
-            for (_, pending) in state.streams.drain() {
+            for (_, mut pending) in state.streams.drain() {
                 pending.drain_all(&mut retained);
             }
             (had, retained)
@@ -674,29 +708,6 @@ impl PyEntryGuard {
 
     fn has_pending_tickets(&self) -> bool {
         !self.state.lock().streams.is_empty()
-    }
-
-    fn collect_pending_tickets(&self) -> Vec<(u64, u64)> {
-        self.state
-            .lock()
-            .streams
-            .iter()
-            .map(|(&stream, pending)| (stream, pending.max_ticket))
-            .collect()
-    }
-
-    #[pyo3(signature = (stream, ticket, keep_alive = None))]
-    fn record_ticket(&self, stream: u64, ticket: u64, keep_alive: Option<Vec<Py<PyAny>>>) {
-        self.record_ticket_inner(stream, ticket, keep_alive);
-    }
-
-    fn clear_ticket(&self, stream: u64, ticket: u64) {
-        let mut dropped: Vec<Py<PyAny>> = Vec::new();
-        {
-            let mut state = self.state.lock();
-            Self::clear_stream_up_to(&mut state.streams, stream, ticket, &mut dropped);
-        }
-        drop(dropped);
     }
 
     fn drain_tickets(&self, py: Python<'_>) -> PyResult<()> {
@@ -810,7 +821,7 @@ impl PyHostStateMap {
         self.inner.pageable_ram_bytes()
     }
 
-    fn collect_live_ids(&self) -> Vec<usize> {
+    fn live_ids(&self) -> Vec<usize> {
         self.inner.live_ids()
     }
 

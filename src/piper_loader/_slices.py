@@ -253,13 +253,15 @@ class SliceLoader:
                 else:
                     stream = get_current_stream_handle(self.device)
                     base_pointer = int(destination.data_ptr())
-                    ticket = self.store._transfer_batch_to_gpu(
-                        entry_ids, [base_pointer + off for off in offsets], stream=stream, device=destination.device
+                    self.store._transfer_batch_to_gpu(
+                        entry_ids,
+                        [base_pointer + off for off in offsets],
+                        stream=stream,
+                        device=destination.device,
+                        guard=self._guard,
+                        keep_alive=(destination,),
+                        synchronize=True,
                     )
-                    if ticket != 0:
-                        self._guard.record_ticket(stream, ticket, (destination,))
-                        self.store._synchronize_ticket(ticket, device=self.device)
-                        self._guard.clear_ticket(stream, ticket)
                     cooled.extend(entry_ids)
         finally:
             if cooled:

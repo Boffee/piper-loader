@@ -30,7 +30,7 @@ impl PyGpuRuntime {
 impl PyGpuRuntime {
     #[staticmethod]
     fn create_auto() -> PyResult<Self> {
-        let runtime = DynamicGpuRuntime::load_auto().map_err(to_python_error)?;
+        let runtime = DynamicGpuRuntime::create_auto().map_err(to_python_error)?;
         Ok(Self {
             inner: Arc::new(runtime),
             fake: None,
@@ -39,7 +39,7 @@ impl PyGpuRuntime {
 
     #[staticmethod]
     fn create_cuda() -> PyResult<Self> {
-        let runtime = DynamicGpuRuntime::load_cuda().map_err(to_python_error)?;
+        let runtime = DynamicGpuRuntime::create_cuda().map_err(to_python_error)?;
         Ok(Self {
             inner: Arc::new(runtime),
             fake: None,
@@ -48,7 +48,7 @@ impl PyGpuRuntime {
 
     #[staticmethod]
     fn create_hip() -> PyResult<Self> {
-        let runtime = DynamicGpuRuntime::load_hip().map_err(to_python_error)?;
+        let runtime = DynamicGpuRuntime::create_hip().map_err(to_python_error)?;
         Ok(Self {
             inner: Arc::new(runtime),
             fake: None,

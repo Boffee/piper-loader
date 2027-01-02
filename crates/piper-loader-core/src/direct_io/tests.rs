@@ -51,23 +51,23 @@ fn reads_strided_and_gather_layouts_across_multiple_windows() {
     for enable_direct in [false, true] {
         let reader = DirectFileReader::new(enable_direct);
 
-        // Strided2D starting at unaligned offset 73, 1024 rows, stride 4096, chunk 1537.
-        let num_chunks = 1024usize;
+        // Strided2D starting at unaligned offset 73, 1024 rows, stride 4096, run 1537.
+        let num_runs = 1024usize;
         let stride = 4096u64;
-        let chunk = 1537usize;
+        let run = 1537usize;
         let offset = 73u64;
         let strided = SliceLayout::Strided2D {
             offset,
-            chunk_bytes: chunk,
+            run_bytes: run,
             stride_bytes: stride,
-            num_chunks,
+            num_runs,
         };
-        let mut out = vec![0u8; num_chunks * chunk];
+        let mut out = vec![0u8; num_runs * run];
         reader.read_layout(&fp, &strided, &mut out).unwrap();
         let mut expected = Vec::with_capacity(out.len());
-        for r in 0..num_chunks {
+        for r in 0..num_runs {
             let s = (offset + (r as u64) * stride) as usize;
-            expected.extend_from_slice(&data[s..s + chunk]);
+            expected.extend_from_slice(&data[s..s + run]);
         }
         assert_eq!(out, expected);
 
@@ -136,9 +136,9 @@ fn direct_eof_tail_read_does_not_downgrade_direct_handle() {
 
     let strided = SliceLayout::Strided2D {
         offset: 8000,
-        chunk_bytes: 100,
+        run_bytes: 100,
         stride_bytes: 200,
-        num_chunks: 5, // ends at 8000 + 4*200 + 100 = 8900 (inside final 4 KiB block)
+        num_runs: 5, // ends at 8000 + 4*200 + 100 = 8900 (inside final 4 KiB block)
     };
     let mut out = vec![0u8; 500];
     reader.read_layout(&fp, &strided, &mut out).unwrap();

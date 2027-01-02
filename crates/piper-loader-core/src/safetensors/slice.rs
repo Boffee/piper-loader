@@ -343,32 +343,32 @@ impl FileTensor {
     pub fn slice_strided_elements(
         &self,
         offset_elements: usize,
-        chunk_elements: usize,
+        run_elements: usize,
         stride_elements: usize,
-        num_chunks: usize,
+        num_runs: usize,
         shape: Vec<usize>,
     ) -> Result<Self> {
         let total = compute_product_u64(&self.shape)?;
         let shape_elements = compute_product_u64(&shape)?;
-        let span_elements = multiply_u64(chunk_elements as u64, num_chunks as u64)?;
+        let span_elements = multiply_u64(run_elements as u64, num_runs as u64)?;
         if shape_elements != span_elements {
             return Err(LoaderError::InvalidArgument(format!(
                 "strided span elements ({span_elements}) do not match shape {shape:?} ({shape_elements})"
             )));
         }
-        if num_chunks > 1 && chunk_elements > 0 && stride_elements < chunk_elements {
+        if num_runs > 1 && run_elements > 0 && stride_elements < run_elements {
             return Err(LoaderError::InvalidArgument(format!(
-                "strided slice stride ({stride_elements}) must be >= chunk ({chunk_elements})"
+                "strided slice stride ({stride_elements}) must be >= run ({run_elements})"
             )));
         }
         let offset_u64 = offset_elements as u64;
-        if num_chunks > 0 && chunk_elements > 0 {
-            let first_end = add_u64(offset_u64, chunk_elements as u64)?;
+        if num_runs > 0 && run_elements > 0 {
+            let first_end = add_u64(offset_u64, run_elements as u64)?;
             let last_start = add_u64(
                 offset_u64,
-                multiply_u64((num_chunks - 1) as u64, stride_elements as u64)?,
+                multiply_u64((num_runs - 1) as u64, stride_elements as u64)?,
             )?;
-            let last_end = add_u64(last_start, chunk_elements as u64)?;
+            let last_end = add_u64(last_start, run_elements as u64)?;
             if first_end > total || last_end > total {
                 return Err(LoaderError::InvalidArgument(format!(
                     "strided element span exceeds tensor numel {total}"
@@ -383,7 +383,7 @@ impl FileTensor {
         if span_elements == 0 {
             return self.with_empty(shape);
         }
-        if num_chunks == 1 || stride_elements == chunk_elements {
+        if num_runs == 1 || stride_elements == run_elements {
             return self.slice_contiguous_elements(offset_elements, shape);
         }
 
@@ -391,22 +391,22 @@ impl FileTensor {
         let element_bytes = self.dtype.element_bytes() as u64;
         let new_nbytes = multiply_u64(span_elements, element_bytes)?;
         let offset_bytes = multiply_u64(offset_u64, element_bytes)?;
-        let chunk_bytes_u64 = multiply_u64(chunk_elements as u64, element_bytes)?;
-        let chunk_bytes = to_usize(chunk_bytes_u64)?;
+        let run_bytes_u64 = multiply_u64(run_elements as u64, element_bytes)?;
+        let run_bytes = to_usize(run_bytes_u64)?;
         let stride_bytes = multiply_u64(stride_elements as u64, element_bytes)?;
-        let first_chunk_end = add_u64(offset_bytes, chunk_bytes_u64)?;
-        // Verify byte offsets up to the final chunk fit in u64 before partitioning.
+        let first_run_end = add_u64(offset_bytes, run_bytes_u64)?;
+        // Verify byte offsets up to the final run fit in u64 before partitioning.
         let _ = add_u64(
             add_u64(
                 offset_bytes,
-                multiply_u64((num_chunks - 1) as u64, stride_bytes)?,
+                multiply_u64((num_runs - 1) as u64, stride_bytes)?,
             )?,
-            chunk_bytes_u64,
+            run_bytes_u64,
         )?;
 
-        // Partition overlapping chunks per physical segment so every segment emits at most
-        // 3 output segments (leading clipped chunk, interior Strided2D run, trailing clipped
-        // chunk), keeping output strictly O(segments) instead of O(num_chunks).
+        // Partition overlapping runs per physical segment so every segment emits at most
+        // 3 output segments (leading clipped run, interior Strided2D run, trailing clipped
+        // run), keeping output strictly O(segments) instead of O(num_runs).
         let push_contiguous =
             |out: &mut Vec<FileSegment>, segment: &FileSegment, start: u64, take_bytes: u64| {
                 out.push(FileSegment {
@@ -425,24 +425,24 @@ impl FileTensor {
                 segment_start = segment_end;
                 continue;
             }
-            let first_index_u64 = if segment_start < first_chunk_end {
+            let first_index_u64 = if segment_start < first_run_end {
                 0
             } else {
-                (segment_start - first_chunk_end) / stride_bytes + 1
+                (segment_start - first_run_end) / stride_bytes + 1
             };
-            if first_index_u64 >= num_chunks as u64 {
+            if first_index_u64 >= num_runs as u64 {
                 break;
             }
             let first_index = first_index_u64 as usize;
             let end_index = (((segment_end - 1 - offset_bytes) / stride_bytes) + 1)
-                .min(num_chunks as u64) as usize;
+                .min(num_runs as u64) as usize;
             if first_index >= end_index {
                 segment_start = segment_end;
                 continue;
             }
 
             let first_start = offset_bytes + (first_index as u64) * stride_bytes;
-            let first_end = first_start + chunk_bytes_u64;
+            let first_end = first_start + run_bytes_u64;
             let full_start = if first_start < segment_start || first_end > segment_end {
                 let overlap_start = first_start.max(segment_start);
                 let overlap_end = first_end.min(segment_end);
@@ -460,7 +460,7 @@ impl FileTensor {
             let mut trailing_partial: Option<(u64, u64)> = None;
             let full_end = if end_index > full_start {
                 let last_start = offset_bytes + ((end_index - 1) as u64) * stride_bytes;
-                let last_end = last_start + chunk_bytes_u64;
+                let last_end = last_start + run_bytes_u64;
                 if last_end > segment_end {
                     trailing_partial = Some((last_start - segment_start, segment_end - last_start));
                     end_index - 1
@@ -476,19 +476,19 @@ impl FileTensor {
                 let segment_offset =
                     offset_bytes + (full_start as u64) * stride_bytes - segment_start;
                 if full_count == 1 {
-                    push_contiguous(&mut raw_segments, segment, segment_offset, chunk_bytes_u64)?;
+                    push_contiguous(&mut raw_segments, segment, segment_offset, run_bytes_u64)?;
                 } else {
                     raw_segments.push(FileSegment {
                         fingerprint: Arc::clone(&segment.fingerprint),
                         layout: slice_single_layout_strided(
                             &segment.layout,
                             segment_offset,
-                            chunk_bytes,
+                            run_bytes,
                             stride_bytes,
                             full_count,
                             &self.shape,
                         )?,
-                        nbytes: multiply_u64(full_count as u64, chunk_bytes_u64)?,
+                        nbytes: multiply_u64(full_count as u64, run_bytes_u64)?,
                     });
                 }
             }

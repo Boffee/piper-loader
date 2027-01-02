@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal, TypedDict, overload
+from typing import Literal, overload
 
 class CheckpointError(RuntimeError): ...
 
@@ -48,9 +48,9 @@ class FileTensor:
     def slice_strided_elements(
         self,
         offset: int,
-        chunk: int,
+        run: int,
         stride: int,
-        num_chunks: int,
+        num_runs: int,
         shape: Sequence[int],
     ) -> FileTensor: ...
     def slice_gather_elements(
@@ -107,14 +107,6 @@ class EntryGuard:
     def unregister_all(self) -> None: ...
     def leak(self) -> None: ...
     def has_pending_tickets(self) -> bool: ...
-    def collect_pending_tickets(self) -> list[tuple[int, int]]: ...
-    def record_ticket(
-        self,
-        stream: int,
-        ticket: int,
-        keep_alive: Sequence[object] | None = None,
-    ) -> None: ...
-    def clear_ticket(self, stream: int, ticket: int) -> None: ...
     def drain_tickets(self) -> None: ...
 
 class GpuRuntime:
@@ -227,7 +219,7 @@ class HostStateMap:
     def pinned_ram_bytes(self) -> int: ...
     @property
     def pageable_ram_bytes(self) -> int: ...
-    def collect_live_ids(self) -> list[int]: ...
+    def live_ids(self) -> list[int]: ...
     def reserve_pinned(self, num_entries: int) -> None: ...
     def release_pinned(self) -> None: ...
     def put_batch_pointer(
@@ -298,19 +290,6 @@ class MailboxStager:
     def drain(self) -> None: ...
     def close(self) -> None: ...
 
-class _RowStoreStatsDict(TypedDict):
-    num_tables: int
-    num_open_files: int
-    max_cached_rows: int
-    num_cached_rows: int
-    cache_hits: int
-    cache_misses: int
-    cache_evictions: int
-    disk_reads: int
-    io_operations: int
-    deduplicated_rows: int
-    is_closed: bool
-
 class RowStore:
     def __init__(
         self,
@@ -330,4 +309,4 @@ class RowStore:
     def clear_idle(self) -> None: ...
     def close(self) -> None: ...
     @property
-    def stats(self) -> _RowStoreStatsDict: ...
+    def stats(self) -> tuple[int, int, int, int, int, int, int, int, int, int]: ...

@@ -229,19 +229,7 @@ class TableLoader:
 
     @property
     def stats(self) -> TableStats:
-        raw = self._raw.stats
-        return TableStats(
-            num_tables=raw["num_tables"],
-            num_open_files=raw["num_open_files"],
-            max_cached_rows=raw["max_cached_rows"],
-            num_cached_rows=raw["num_cached_rows"],
-            cache_hits=raw["cache_hits"],
-            cache_misses=raw["cache_misses"],
-            cache_evictions=raw["cache_evictions"],
-            disk_reads=raw["disk_reads"],
-            io_operations=raw["io_operations"],
-            deduplicated_rows=raw["deduplicated_rows"],
-        )
+        return TableStats(*self._raw.stats)
 
     def get_spec(self, module: nn.Module) -> TableSpec | None:
         return self._by_module_id.get(id(module))

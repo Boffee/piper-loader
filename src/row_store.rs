@@ -5,7 +5,7 @@ use std::sync::Arc;
 use piper_loader_core::{FileTensor, RowStore, RowStoreConfig};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::PyTuple;
 
 use crate::safetensors::PyFileTensor;
 use crate::{slice_host_mut, to_python_error, validate_host_pointer_range};
@@ -94,21 +94,23 @@ impl PyRowStore {
     }
 
     #[getter]
-    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let stats = self.inner.stats();
-        let dict = PyDict::new(py);
-        dict.set_item("num_tables", stats.num_tables)?;
-        dict.set_item("num_open_files", stats.num_open_files)?;
-        dict.set_item("max_cached_rows", stats.cache.max_cached_rows)?;
-        dict.set_item("num_cached_rows", stats.cache.num_cached_rows)?;
-        dict.set_item("cache_hits", stats.cache.hits)?;
-        dict.set_item("cache_misses", stats.cache.misses)?;
-        dict.set_item("cache_evictions", stats.cache.evictions)?;
-        dict.set_item("disk_reads", stats.disk_reads)?;
-        dict.set_item("io_operations", stats.io_operations)?;
-        dict.set_item("deduplicated_rows", stats.deduplicated_rows)?;
-        dict.set_item("is_closed", stats.is_closed)?;
-        Ok(dict)
+        PyTuple::new(
+            py,
+            [
+                stats.num_tables as u64,
+                stats.num_open_files as u64,
+                stats.cache.max_cached_rows as u64,
+                stats.cache.num_cached_rows as u64,
+                stats.cache.hits,
+                stats.cache.misses,
+                stats.cache.evictions,
+                stats.disk_reads,
+                stats.io_operations,
+                stats.deduplicated_rows,
+            ],
+        )
     }
 }
 

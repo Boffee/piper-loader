@@ -205,13 +205,13 @@ impl PyFileTensor {
     fn slice_strided_elements(
         &self,
         offset: usize,
-        chunk: usize,
+        run: usize,
         stride: usize,
-        num_chunks: usize,
+        num_runs: usize,
         shape: Vec<usize>,
     ) -> PyResult<Self> {
         self.inner
-            .slice_strided_elements(offset, chunk, stride, num_chunks, shape)
+            .slice_strided_elements(offset, run, stride, num_runs, shape)
             .map(|inner| Self { inner })
             .map_err(to_python_error)
     }

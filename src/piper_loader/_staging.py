@@ -194,10 +194,12 @@ def transfer_tensors(
     device: torch.device,
     stream: int,
     pointers: Sequence[int] | None = None,
-    on_ticket: Callable[[int, Sequence[torch.Tensor]], None] | None = None,
+    guard: EntryGuard | None = None,
+    keep_alive: Sequence[object] | None = None,
+    synchronize: bool = False,
     pinned_only: bool = False,
 ) -> int | None:
-    """Transfer `entry_ids` into `buffers` via CPU host read or batched GPU DMA."""
+    """Transfer `entry_ids` into `buffers` via CPU host read or fused batched GPU DMA."""
     if not entry_ids:
         return 0
     if device.type == "cpu" and store.runtime.backend != "fake":
@@ -214,18 +216,17 @@ def transfer_tensors(
                 store._read_cpu_region((entry_id,), buffer, (0,))
         return 0
     resolved_pointers = pointers if pointers is not None else [int(buffer.data_ptr()) for buffer in buffers]
-    ticket = store._transfer_batch_to_gpu(
+    resolved_keep_alive = buffers if (guard is not None and keep_alive is None) else keep_alive
+    return store._transfer_batch_to_gpu(
         entry_ids,
         resolved_pointers,
         stream=stream,
         device=device,
         pinned_only=pinned_only,
+        guard=guard,
+        keep_alive=resolved_keep_alive,
+        synchronize=synchronize,
     )
-    if ticket is None:
-        return None
-    if on_ticket is not None and ticket != 0:
-        on_ticket(ticket, buffers)
-    return ticket
 
 
 class StreamPair:

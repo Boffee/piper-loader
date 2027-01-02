@@ -373,10 +373,10 @@ def test_state_cache_save_slots_prechecks_multibatch_host_capacity_cpu(
         # Pre-existing host entry (entry 7) must survive rollback of newly inserted entries.
         pre = torch.full((1, 3072), 77, dtype=torch.uint8)
         cache_unaligned._save_slots_to_host(pre, [(0, 7)], pageable=True)
-        assert cache_unaligned._state_map.collect_live_ids() == [7]
+        assert cache_unaligned._state_map.live_ids() == [7]
         with pytest.raises(RuntimeError, match="capacity exhausted"):
             cache_unaligned.unload(preserve=True)
-        assert cache_unaligned.is_loaded and cache_unaligned._state_map.collect_live_ids() == [7]
+        assert cache_unaligned.is_loaded and cache_unaligned._state_map.live_ids() == [7]
     finally:
         cache_unaligned.close()
 

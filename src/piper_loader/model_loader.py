@@ -11,7 +11,7 @@ from typing import Self
 import torch
 from torch import nn
 
-from ._blocks import BlockLoader, is_current_stream_capturing, unwrap_module
+from ._blocks import BlockLoader, unwrap_module
 from ._model_binding import (
     OffloadConfig,
     WeightMapping,
@@ -31,6 +31,7 @@ from ._packing import (
 )
 from ._slice_layout import validate_resident_slices
 from ._slices import SliceBinding, SliceLoader
+from ._staging import is_current_stream_capturing
 from ._tables import (
     TableLoader,
     TableSpec,
@@ -334,7 +335,7 @@ class ModelLoader[M: nn.Module = nn.Module]:
         try:
             if self._load_state is not None:
                 self._release_gpu_state()
-            self._bound.blocks.validate_all_cpu_slots()
+            self._bound.blocks.validate_all_cpu_fields()
             self._bound.blocks.load(num_resident_blocks, plan=self._adapter_plan)
             for loader, plan in zip(self._bound.slice_loaders, slice_plans, strict=True):
                 loader.load(plan)
