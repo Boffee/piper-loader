@@ -2117,21 +2117,18 @@ def _open_fake_cuda_offload_runtime(
     sl = loader._bound.slice_loaders[0]
     assert sl._state is not None and sl._state.offload is not None
     meta_offload = sl._state.offload
-    storage_ids = _slice_runtime.SliceStorageIds(
-        sl._fixed_entry_ids, sl._payload_entry_ids, sl._slice_payload_bytes
-    )
     with FakeTensorMode():
         runtime = _slice_runtime.open_offload_runtime(
             sl.store,
             torch.device("cuda:0"),
             sl._guard,
             sl.budget,
-            storage_ids,
-            meta_offload.tier_num_resident,
-            (),
-            meta_offload.directory,
-            sl._state.device_slabs,
-            sl._state.device_offsets,
+            (sl._fixed_entry_ids, sl._payload_entry_ids, sl._slice_payload_bytes),
+            tier_num_resident=meta_offload.tier_num_resident,
+            scratch_strides=(),
+            directory=meta_offload.directory,
+            device_slabs=sl._state.device_slabs,
+            device_offsets=sl._state.device_offsets,
         )
     # Keep wave_maps on `meta` so `stream_passes()` slicing never invokes CUDA ops on CPU-only torch builds.
     object.__setattr__(

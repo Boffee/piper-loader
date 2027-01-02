@@ -680,21 +680,24 @@ fn host_state_map_put_batch_duplicates_oom_rollback_and_sub_slab_reservation() {
     map_small.reserve_pinned(0);
     assert_eq!(map_small.pinned_ram_bytes(), 0);
 
-    // 3. Same-tier compaction with an empty slab preceding multiple sparse live slabs must
+    // 3. Same-tier pinned compaction with an empty slab preceding multiple sparse live slabs must
     //    terminate in O(slabs) steps and pack live entries without ping-ponging into empty slabs.
-    let map_compact = HostStateMap::new(None, 8, 2048, Some(0), Some(16 * 1024)).unwrap();
-    // 3 separate 2-slot slabs: [0, 1], [2, 3], [4, 5].
+    let gpu_compact = Arc::new(FakeGpuRuntime::new());
+    let rt_compact: Arc<dyn GpuRuntime> = gpu_compact;
+    let map_compact =
+        HostStateMap::new(Some(rt_compact), 8, 2048, Some(16 * 1024), Some(0)).unwrap();
+    // 3 separate 2-slot pinned slabs: [0, 1], [2, 3], [4, 5].
     for pair in [[0, 1], [2, 3], [4, 5]] {
         let mut payload = vec![0u8; 4096];
         payload[..2048].fill(pair[0] as u8 + 1);
         payload[2048..].fill(pair[1] as u8 + 1);
-        map_compact.put_batch(&pair, &payload, true).unwrap();
+        map_compact.put_batch(&pair, &payload, false).unwrap();
     }
     // Empty slab 0 completely and leave 1 entry each in slabs 1 and 2, then delete in one call.
     map_compact.delete(&[0, 1, 2, 4]);
     assert_eq!(map_compact.num_entries(), 2);
     assert_eq!(map_compact.num_live_chunks(), 1);
-    assert_eq!(map_compact.pageable_ram_bytes(), 4096);
+    assert_eq!(map_compact.pinned_ram_bytes(), 4096);
     let mut out = vec![0u8; 4096];
     assert_eq!(
         map_compact.read_batch_into(&[3, 5], &mut out).unwrap(),
@@ -728,10 +731,11 @@ fn host_state_map_uses_full_page_rounded_slab_capacity_and_defers_leased_delete(
     map.clear();
     assert_eq!(gpu.stats().registered_regions, 0);
 
-    // 2. Deleting an entry on a leased slab must NOT return its slot to `freed` until all leases
-    //    on that slab drop to zero (preventing overlapping D2H reuse during an active read lease).
-    let map_leased = HostStateMap::new(None, 4, 4096, Some(0), Some(8192)).unwrap();
-    map_leased.put_bytes(0, &[0x11u8; 4096], true).unwrap();
+    // 2. Deleting an entry on a leased pinned slab must NOT return its slot to `freed` until all
+    //    leases on that slab drop to zero (preventing overlapping D2H reuse during an active read).
+    let rt_leased: Arc<dyn GpuRuntime> = Arc::new(FakeGpuRuntime::new());
+    let map_leased = HostStateMap::new(Some(rt_leased), 4, 4096, Some(8192), Some(0)).unwrap();
+    map_leased.put_bytes(0, &[0x11u8; 4096], false).unwrap();
     let chunk_idx = map_leased.acquire_first_chunk_lease_for_test().unwrap() as usize;
     map_leased.delete(&[0]);
     assert_eq!(map_leased.num_entries(), 0);

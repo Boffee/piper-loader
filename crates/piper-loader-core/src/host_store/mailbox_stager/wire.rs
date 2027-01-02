@@ -64,14 +64,20 @@ pub(super) const fn align_up(value: usize, alignment: usize) -> Option<usize> {
     }
 }
 
-/// Compute `(offset_evict_entries, offset_promoted_flags, offset_source_pointers,
-/// offset_destination_pointers, slot_stride_bytes)` matching
+/// 64B-aligned byte offsets and stride for one `HostMailbox` ring slot matching
 /// `piper_kernels.cache.host_mailbox_specs(num_slots, max_items, max_slabs)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SlotLayout {
+    pub(super) offset_evict_entries: usize,
+    pub(super) offset_promoted_flags: usize,
+    pub(super) offset_source_pointers: usize,
+    pub(super) offset_destination_pointers: usize,
+    pub(super) slot_stride_bytes: usize,
+    pub(super) max_entries: usize,
+}
+
 #[must_use]
-pub(super) fn compute_mailbox_slot_layout(
-    max_entries: usize,
-    max_slabs: usize,
-) -> (usize, usize, usize, usize, usize) {
+pub(super) fn compute_mailbox_slot_layout(max_entries: usize, max_slabs: usize) -> SlotLayout {
     let entries_raw = max_entries.checked_mul(4).expect("mailbox layout overflow");
     let entries_bytes = align_up(entries_raw, MAILBOX_ALIGNMENT).expect("mailbox layout overflow");
     let promoted_bytes = align_up(max_entries, MAILBOX_ALIGNMENT).expect("mailbox layout overflow");
@@ -81,28 +87,29 @@ pub(super) fn compute_mailbox_slot_layout(
         .expect("mailbox layout overflow");
     let pointers_bytes =
         align_up(pointers_raw, MAILBOX_ALIGNMENT).expect("mailbox layout overflow");
-    let offset_evict = MAILBOX_OFFSET_FETCH_ENTRIES
+    let offset_evict_entries = MAILBOX_OFFSET_FETCH_ENTRIES
         .checked_add(entries_bytes)
         .expect("mailbox layout overflow");
-    let offset_promoted = offset_evict
+    let offset_promoted_flags = offset_evict_entries
         .checked_add(entries_bytes)
         .expect("mailbox layout overflow");
-    let offset_source = offset_promoted
+    let offset_source_pointers = offset_promoted_flags
         .checked_add(promoted_bytes)
         .expect("mailbox layout overflow");
-    let offset_destination = offset_source
+    let offset_destination_pointers = offset_source_pointers
         .checked_add(pointers_bytes)
         .expect("mailbox layout overflow");
-    let stride = offset_destination
+    let slot_stride_bytes = offset_destination_pointers
         .checked_add(pointers_bytes)
         .expect("mailbox layout overflow");
-    (
-        offset_evict,
-        offset_promoted,
-        offset_source,
-        offset_destination,
-        stride,
-    )
+    SlotLayout {
+        offset_evict_entries,
+        offset_promoted_flags,
+        offset_source_pointers,
+        offset_destination_pointers,
+        slot_stride_bytes,
+        max_entries,
+    }
 }
 
 /// Compute `(offset_fault, ring_bytes)` for a ring of `num_slots` slots plus the trailing
@@ -199,33 +206,10 @@ impl BounceLayout {
 #[derive(Clone, Copy)]
 pub(super) struct SlotView {
     pub(super) base: usize,
-    pub(super) offset_evict_entries: usize,
-    pub(super) offset_promoted_flags: usize,
-    pub(super) offset_source_pointers: usize,
-    pub(super) offset_destination_pointers: usize,
-    pub(super) max_entries: usize,
+    pub(super) layout: SlotLayout,
 }
 
 impl SlotView {
-    #[inline]
-    pub(super) fn from_parts(
-        base: usize,
-        offset_evict_entries: usize,
-        offset_promoted_flags: usize,
-        offset_source_pointers: usize,
-        offset_destination_pointers: usize,
-        max_entries: usize,
-    ) -> Self {
-        Self {
-            base,
-            offset_evict_entries,
-            offset_promoted_flags,
-            offset_source_pointers,
-            offset_destination_pointers,
-            max_entries,
-        }
-    }
-
     #[inline]
     pub(super) fn get_atomic_i64(&self, offset: usize) -> &AtomicI64 {
         // SAFETY: `self.base` is 64B-aligned (`slot_stride_bytes` is a multiple of 64B from a
@@ -253,6 +237,36 @@ impl SlotView {
     }
 
     #[inline]
+    pub(super) fn read_ack_sequence(&self) -> i64 {
+        self.get_atomic_i64(MAILBOX_OFFSET_ACK_SEQUENCE)
+            .load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn read_free_generation(&self) -> i64 {
+        self.get_atomic_i64(MAILBOX_OFFSET_FREE_GENERATION)
+            .load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn read_status(&self) -> i32 {
+        self.get_atomic_i32(MAILBOX_OFFSET_STATUS)
+            .load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn write_request_sequence(&self, sequence: i64) {
+        self.get_atomic_i64(MAILBOX_OFFSET_REQUEST_SEQUENCE)
+            .store(sequence, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn write_done_sequence(&self, sequence: i64) {
+        self.get_atomic_i64(MAILBOX_OFFSET_DONE_SEQUENCE)
+            .store(sequence, Ordering::Release);
+    }
+
+    #[inline]
     pub(super) fn write_ack(&self, sequence: i64, status: i32) {
         self.get_atomic_i32(MAILBOX_OFFSET_STATUS)
             .store(status, Ordering::Relaxed);
@@ -264,6 +278,54 @@ impl SlotView {
     pub(super) fn write_free_generation(&self, next_generation: i64) {
         self.get_atomic_i64(MAILBOX_OFFSET_FREE_GENERATION)
             .store(next_generation, Ordering::Release);
+    }
+
+    /// Write Cacheline 0 metadata plus `fetch_entries`, `promoted_flags`, and `evict_entries`.
+    ///
+    /// # Safety
+    /// Caller guarantees exclusive ownership of `self` until `write_request_sequence` Release,
+    /// `fetch_entries.len() <= max_entries`, `evict_entries.len() <= max_entries`, and
+    /// `promoted_flags.is_empty() || promoted_flags.len() == fetch_entries.len()`.
+    pub(super) unsafe fn write_request(
+        &self,
+        tag: i32,
+        num_slabs: usize,
+        fetch_entries: &[i32],
+        evict_entries: &[i32],
+        promoted_flags: &[u8],
+    ) {
+        // SAFETY: Caller guarantees exclusive ownership and length bounds.
+        unsafe {
+            *((self.base + MAILBOX_OFFSET_NUM_FETCH) as *mut i32) = fetch_entries.len() as i32;
+            *((self.base + MAILBOX_OFFSET_NUM_EVICT) as *mut i32) = evict_entries.len() as i32;
+            *((self.base + MAILBOX_OFFSET_NUM_SLABS) as *mut i32) = num_slabs as i32;
+            *((self.base + MAILBOX_OFFSET_TAG) as *mut i32) = tag;
+            *((self.base + MAILBOX_OFFSET_FLAGS) as *mut i32) = 0;
+            if !fetch_entries.is_empty() {
+                std::ptr::copy_nonoverlapping(
+                    fetch_entries.as_ptr(),
+                    (self.base + MAILBOX_OFFSET_FETCH_ENTRIES) as *mut i32,
+                    fetch_entries.len(),
+                );
+                let flags_dst = (self.base + self.layout.offset_promoted_flags) as *mut u8;
+                if promoted_flags.is_empty() {
+                    std::ptr::write_bytes(flags_dst, 0, fetch_entries.len());
+                } else {
+                    std::ptr::copy_nonoverlapping(
+                        promoted_flags.as_ptr(),
+                        flags_dst,
+                        promoted_flags.len(),
+                    );
+                }
+            }
+            if !evict_entries.is_empty() {
+                std::ptr::copy_nonoverlapping(
+                    evict_entries.as_ptr(),
+                    (self.base + self.layout.offset_evict_entries) as *mut i32,
+                    evict_entries.len(),
+                );
+            }
+        }
     }
 
     #[inline]
@@ -286,7 +348,7 @@ impl SlotView {
         if num_entries == 0 {
             return;
         }
-        debug_assert!(num_entries <= self.max_entries);
+        debug_assert!(num_entries <= self.layout.max_entries);
         debug_assert!((self.base + offset).is_multiple_of(std::mem::align_of::<T>()));
         // SAFETY: Caller guarantees `num_entries <= max_entries`, `self.base + offset` is
         // 64B-aligned and valid for `num_entries` elements of `T`, and synchronized by
@@ -298,7 +360,7 @@ impl SlotView {
 
     #[inline]
     pub(super) fn read_promoted_flags(&self, num_entries: usize, output: &mut Vec<u8>) {
-        self.read_slot_span(self.offset_promoted_flags, num_entries, output);
+        self.read_slot_span(self.layout.offset_promoted_flags, num_entries, output);
     }
 
     #[inline]
@@ -308,7 +370,7 @@ impl SlotView {
 
     #[inline]
     pub(super) fn read_evict_entries(&self, num_entries: usize, output: &mut Vec<i32>) {
-        self.read_slot_span(self.offset_evict_entries, num_entries, output);
+        self.read_slot_span(self.layout.offset_evict_entries, num_entries, output);
     }
 
     #[inline]
@@ -316,8 +378,8 @@ impl SlotView {
         // SAFETY: `slab < max_slabs && index < max_entries`; exclusive CPU ownership between
         // `request_sequence` and `ack_sequence`.
         unsafe {
-            let destination = (self.base + self.offset_source_pointers) as *mut u64;
-            *destination.add(slab * self.max_entries + index) = pointer;
+            let destination = (self.base + self.layout.offset_source_pointers) as *mut u64;
+            *destination.add(slab * self.layout.max_entries + index) = pointer;
         }
     }
 
@@ -326,8 +388,8 @@ impl SlotView {
         // SAFETY: `slab < max_slabs && index < max_entries`; exclusive CPU ownership between
         // `request_sequence` and `ack_sequence`.
         unsafe {
-            let destination = (self.base + self.offset_destination_pointers) as *mut u64;
-            *destination.add(slab * self.max_entries + index) = pointer;
+            let destination = (self.base + self.layout.offset_destination_pointers) as *mut u64;
+            *destination.add(slab * self.layout.max_entries + index) = pointer;
         }
     }
 }

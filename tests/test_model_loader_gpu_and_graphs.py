@@ -860,8 +860,8 @@ def test_gpu_eager_block_staging_and_immediate_graph_capture(
             assert loader._bound.blocks.stream_pool is not None
             mailbox = loader._bound.blocks.stream_pool._mailbox
             assert mailbox is not None and mailbox.num_rings == 1
-            preregistered_tags = len(mailbox._tag_map)
-            assert preregistered_tags == 5
+            preregistered_stages = len(mailbox._segmented_stages)
+            assert preregistered_stages == 5
             mailbox_fetches = _count_mailbox_fetches(mailbox, monkeypatch)
 
             out_cold = shell(x_gpu, loader=loader)
@@ -889,7 +889,7 @@ def test_gpu_eager_block_staging_and_immediate_graph_capture(
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.device(device), torch.cuda.graph(graph, stream=torch.cuda.Stream(device=device)):
                 out_graph = shell(x_gpu, loader=loader)
-            assert mailbox_fetches[0] == 5 and len(mailbox._tag_map) == preregistered_tags
+            assert mailbox_fetches[0] == 5 and len(mailbox._segmented_stages) == preregistered_stages
             _replay_stream_graph(graph, out_graph, expected.to(device))
             del graph
     finally:

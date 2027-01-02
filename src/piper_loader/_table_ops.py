@@ -407,64 +407,58 @@ def allocate_table_buffer(
     with torch.inference_mode(False), enter_device_context(device):
         stream_handle = get_current_stream_handle(device)
         quantized = spec.quantized
-        if quantized is not None:
+        if quantized is None:
+            backing = torch.empty((num_rows, *spec.row_shape), dtype=spec.dtype, device=device)
+            wrapped = backing
+            field_specs = ((backing, spec.row_bytes),)
+        else:
             offsets, total_packed = compute_packed_field_offsets(spec.field_row_bytes, num_rows)
             backing = torch.empty((total_packed,), dtype=torch.uint8, device=device)
             views: dict[str, torch.Tensor] = {}
-            slabs: list[torch.Tensor] = []
-            unpads: list[tuple[torch.Tensor, torch.Tensor, int]] = []
-            extra_owned: list[torch.Tensor] = []
-            extra_vram_bytes = 0
+            field_list: list[tuple[torch.Tensor, int]] = []
             for field, offset in zip(quantized.fields, offsets, strict=True):
-                field_bytes = num_rows * field.row_bytes
                 view = (
                     torch.empty((0, *field.row_shape), dtype=field.dtype, device=device)
                     if num_rows == 0
-                    else backing[offset : offset + field_bytes]
+                    else backing[offset : offset + num_rows * field.row_bytes]
                     .view(field.dtype)
                     .view(num_rows, *field.row_shape)
                 )
                 views[field.name] = view
-                slab, unpad, pad_vram_bytes = _build_field_slab(
-                    device, view, num_rows, field.row_bytes
-                )
-                slabs.append(slab)
-                if unpad is not None:
-                    unpads.append(unpad)
-                    extra_owned.append(slab)
-                    extra_vram_bytes += pad_vram_bytes
+                field_list.append((view, field.row_bytes))
             views.update(shared_device)
             wrapped = quantized.weight_type.from_storage(views, quantized.metadata)
-            if device.type == "meta":
-                owned_tensors: tuple[torch.Tensor, ...] = (backing, *extra_owned)
-                vram_bytes = 0
-            else:
-                base_owned, base_vram_bytes = _collect_quantized_buffer_owned_storage(
-                    wrapped, backing, shared_device
-                )
-                owned_tensors = (*base_owned, *extra_owned)
-                vram_bytes = base_vram_bytes + extra_vram_bytes
-            return TableBuffer(
-                backing=backing,
-                wrapped=wrapped,
-                owned_gpu_tensors=owned_tensors,
-                slab_tensors=tuple(slabs),
-                unpad_copies=tuple(unpads),
-                vram_bytes=vram_bytes,
-                stream_handle=stream_handle,
-            )
+            field_specs = tuple(field_list)
 
-        buffer = torch.empty((num_rows, *spec.row_shape), dtype=spec.dtype, device=device)
-        slab, unpad, pad_vram_bytes = _build_field_slab(device, buffer, num_rows, spec.row_bytes)
-        vram_bytes = 0 if device.type == "meta" else int(buffer.nbytes) + pad_vram_bytes
-        owned = (buffer, slab) if unpad is not None else (buffer,)
+        slabs: list[torch.Tensor] = []
+        unpads: list[tuple[torch.Tensor, torch.Tensor, int]] = []
+        extra_owned: list[torch.Tensor] = []
+        extra_vram_bytes = 0
+        for view, row_bytes in field_specs:
+            slab, unpad, pad_vram_bytes = _build_field_slab(device, view, num_rows, row_bytes)
+            slabs.append(slab)
+            if unpad is not None:
+                unpads.append(unpad)
+                extra_owned.append(slab)
+                extra_vram_bytes += pad_vram_bytes
+
+        if device.type == "meta":
+            base_owned: tuple[torch.Tensor, ...] = (backing,)
+            base_vram_bytes = 0
+        elif isinstance(wrapped, QuantizedWeight):
+            base_owned, base_vram_bytes = _collect_quantized_buffer_owned_storage(
+                wrapped, backing, shared_device
+            )
+        else:
+            base_owned, base_vram_bytes = (backing,), int(backing.nbytes)
+
         return TableBuffer(
-            backing=buffer,
-            wrapped=buffer,
-            owned_gpu_tensors=owned,
-            slab_tensors=(slab,),
-            unpad_copies=() if unpad is None else (unpad,),
-            vram_bytes=vram_bytes,
+            backing=backing,
+            wrapped=wrapped,
+            owned_gpu_tensors=(*base_owned, *extra_owned),
+            slab_tensors=tuple(slabs),
+            unpad_copies=tuple(unpads),
+            vram_bytes=base_vram_bytes + extra_vram_bytes,
             stream_handle=stream_handle,
         )
 

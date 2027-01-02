@@ -294,24 +294,23 @@ pub(super) fn stage_row_table(
             return Ok(());
         }
         let first_ids = &fetch_entries[..rows_per_table];
-        for &raw_id in first_ids {
-            if raw_id < 0 {
-                return Err(LoaderError::InvalidArgument(
-                    "RowTable multi-table batch does not support mixed negative skip entries"
-                        .into(),
-                ));
-            }
-            scratch.row_ids.push(raw_id as u64);
+        if first_ids.iter().any(|&raw_id| raw_id < 0) {
+            return Err(LoaderError::InvalidArgument(
+                "RowTable multi-table batch does not support mixed negative skip entries".into(),
+            ));
         }
-        for table_position in 1..num_tables {
-            let slice = &fetch_entries
-                [table_position * rows_per_table..(table_position + 1) * rows_per_table];
-            if slice != first_ids {
-                return Err(LoaderError::InvalidArgument(
-                    "RowTable multi-table batch fetch_entries must repeat identical row IDs".into(),
-                ));
-            }
+        if !fetch_entries
+            .chunks_exact(rows_per_table)
+            .skip(1)
+            .all(|chunk| chunk == first_ids)
+        {
+            return Err(LoaderError::InvalidArgument(
+                "RowTable multi-table batch fetch_entries must repeat identical row IDs".into(),
+            ));
         }
+        scratch
+            .row_ids
+            .extend(first_ids.iter().map(|&id| id as u64));
         scratch.active_positions.extend(0..fetch_entries.len());
         fetch_entries.len()
     };

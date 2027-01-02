@@ -19,7 +19,6 @@ pub struct FakeGpuStats {
     pub events_destroyed: u64,
     pub events_recorded: u64,
     pub event_queries: u64,
-    pub stream_waits: u64,
     pub event_synchronizations: u64,
     pub stream_synchronizations: u64,
     pub stream_queries: u64,
@@ -423,15 +422,6 @@ impl GpuRuntime for FakeGpuRuntime {
             }
         }
         state.stats.event_synchronizations += 1;
-        Ok(())
-    }
-
-    fn wait_stream_event(&self, _stream: StreamHandle, event: EventHandle) -> Result<()> {
-        let mut state = self.state.lock();
-        if !state.events.contains_key(&event) {
-            return Err(LoaderError::Gpu("unknown fake event".into()));
-        }
-        state.stats.stream_waits += 1;
         Ok(())
     }
 

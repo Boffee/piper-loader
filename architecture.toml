@@ -219,6 +219,7 @@ owns = "Multi-table CPU/NVMe RowStore with shared shard FDs and S3-FIFO row cach
 deps = [
     "rust_direct_io",
     "rust_error",
+    "rust_host_memory",
     "rust_row_cache",
     "rust_safetensors",
 ]

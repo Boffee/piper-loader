@@ -149,48 +149,35 @@ def pack_device_offsets(
 
 
 def _compute_offload_vram_bytes(
-    num_slices: int,
-    layout: SliceLayout,
-    tiers: Sequence[_TierSpec],
-    tier_num_resident: Sequence[int],
-    *,
-    max_active: int,
-    max_control_slices: int,
-    mailbox_control_bytes: int,
+    config: SliceBudgetConfig, tier_num_resident: Sequence[int]
 ) -> int:
     total_resident = sum(tier_num_resident)
-    total_slots = total_resident + max_active
-    num_tables = layout.num_offset_tables
-    has_slice_tier = len(tiers) > 1 or any(tier.always_resident for tier in tiers)
+    total_slots = total_resident + config.max_active
+    num_tables = config.layout.num_offset_tables
     total = (
-        total_slots * layout.record_stride_bytes
+        total_slots * config.layout.record_stride_bytes
         + _compute_slot_directory_bytes(
-            num_slices, total_resident, max_active, has_slice_tier=has_slice_tier, num_tiers=len(tiers)
+            config.num_slices,
+            total_resident,
+            config.max_active,
+            has_slice_tier=config.has_slice_tier,
+            num_tiers=len(config.tiers),
         )
-        + 2 * num_slices * 4
-        + (2 * max_control_slices + 1) * 4
-        + mailbox_control_bytes
+        + 2 * config.num_slices * 4
+        + (2 * config.max_control_slices + 1) * 4
+        + config.mailbox_control_bytes
     )
     if num_tables:
-        scratch_strides = compute_scratch_stride_bytes(tiers, tier_num_resident, num_tables)
+        scratch_strides = compute_scratch_stride_bytes(config.tiers, tier_num_resident, num_tables)
         total += sum(
             tier.resident_payload_bytes if tier.always_resident else nr * tier.total_payload_bytes
-            for nr, tier in zip(tier_num_resident, tiers, strict=True)
+            for nr, tier in zip(tier_num_resident, config.tiers, strict=True)
         )
-        total += max_active * sum(scratch_strides) + num_tables * (total_slots * 8 + num_slices * 4)
+        total += config.max_active * sum(scratch_strides) + num_tables * (total_slots * 8 + config.num_slices * 4)
     return total
 
 
-def compute_offload_vram_bytes(config: SliceBudgetConfig, tier_num_resident: Sequence[int]) -> int:
-    return _compute_offload_vram_bytes(
-        config.num_slices,
-        config.layout,
-        config.tiers,
-        tier_num_resident,
-        max_active=config.max_active,
-        max_control_slices=config.max_control_slices,
-        mailbox_control_bytes=config.mailbox_control_bytes,
-    )
+compute_offload_vram_bytes = _compute_offload_vram_bytes
 
 
 def build_budget_config(
@@ -208,18 +195,16 @@ def build_budget_config(
         + sum(sum(strides) for strides in slice_payload_stride_bytes)
         + layout.num_offset_tables * num_slices * 8
     )
-
-    def _cost(nr: Sequence[int]) -> int:
-        return _compute_offload_vram_bytes(
-            num_slices,
-            layout,
-            tiers,
-            nr,
-            max_active=max_active,
-            max_control_slices=max_control_slices,
-            mailbox_control_bytes=mailbox_control_bytes,
-        )
-
+    has_tier = len(tiers) > 1 or any(t.always_resident for t in tiers)
+    dir_slot_bytes = _compute_slot_directory_bytes(
+        num_slices, 1, max_active, has_slice_tier=has_tier, num_tiers=len(tiers)
+    ) - _compute_slot_directory_bytes(
+        num_slices, 0, max_active, has_slice_tier=has_tier, num_tiers=len(tiers)
+    )
+    probe = SliceBudgetConfig(
+        num_slices, layout, tiers, max_active, max_control_slices, mailbox_control_bytes,
+        dir_slot_bytes, full_vram_bytes, (), full_vram_bytes,
+    )
     resident = [tier.num_slices if tier.always_resident else 0 for tier in tiers]
     if len(tiers) > 1 and layout.num_offset_tables > 0:
         # Auto-keep any giant tier resident when full residency costs <= the scratch overhead it forces.
@@ -227,11 +212,11 @@ def build_budget_config(
             offloaded = [i for i, t in enumerate(tiers) if not t.always_resident and resident[i] < t.num_slices]
             if len(offloaded) <= 1:
                 break
-            best_i, best_cost = -1, _cost(resident)
+            best_i, best_cost = -1, compute_offload_vram_bytes(probe, resident)
             for i in offloaded:
                 cand = list(resident)
                 cand[i] = tiers[i].num_slices
-                if (cost := _cost(cand)) < best_cost:
+                if (cost := compute_offload_vram_bytes(probe, cand)) < best_cost:
                     best_i, best_cost = i, cost
             if best_i < 0:
                 break
@@ -240,13 +225,7 @@ def build_budget_config(
     min_vram_bytes = (
         full_vram_bytes
         if all(nr >= t.num_slices for nr, t in zip(base_resident, tiers, strict=True))
-        else min(_cost(base_resident), full_vram_bytes)
-    )
-    has_tier = len(tiers) > 1 or any(t.always_resident for t in tiers)
-    dir_slot_bytes = _compute_slot_directory_bytes(
-        num_slices, 1, max_active, has_slice_tier=has_tier, num_tiers=len(tiers)
-    ) - _compute_slot_directory_bytes(
-        num_slices, 0, max_active, has_slice_tier=has_tier, num_tiers=len(tiers)
+        else min(compute_offload_vram_bytes(probe, base_resident), full_vram_bytes)
     )
     return SliceBudgetConfig(
         num_slices, layout, tiers, max_active, max_control_slices, mailbox_control_bytes,

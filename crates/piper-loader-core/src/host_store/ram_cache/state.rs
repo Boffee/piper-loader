@@ -7,12 +7,14 @@ use super::chunk_arena::{ChunkArena, ChunkSpan};
 use crate::error::Result;
 use crate::gpu_ffi::{PinnedHostRegion, StreamHandle};
 use crate::host_memory::{AlignedRegion, resolve_aligned_size};
-use crate::host_store::entry::{EntryId, FileTensorKey, PlacementHint, RegisteredEntry};
+use crate::host_store::entry::{EntryId, PlacementHint, RegisteredEntry};
 use crate::host_store::transfer_guard::TicketLease;
+use crate::safetensors::FileTensorIdentity;
 use crate::ticket_ring::TicketRing;
 
 pub(in crate::host_store) const MAX_FREQUENCY: u8 = 7;
-pub(super) const FREQUENCY_TABLE_LEN: usize = (MAX_FREQUENCY as usize) + 1;
+/// Priority buckets: `0` = rolling prefetch, `1..=8` = cached (`1 + frequency`).
+pub(super) const PRIORITY_TABLE_LEN: usize = (MAX_FREQUENCY as usize) + 2;
 
 pub(in crate::host_store) enum CacheStep<T> {
     Done(T),
@@ -23,12 +25,6 @@ pub(in crate::host_store) enum CacheStep<T> {
 pub(in crate::host_store) enum RamTier {
     Pinned,
     Pageable,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ResidencyKind {
-    Cached,
-    RollingPrefetch,
 }
 
 #[cfg(test)]
@@ -63,7 +59,7 @@ impl TierStorage {
 pub(super) struct CachedSpan {
     pub(super) storage: TierStorage,
     pub(super) nbytes: usize,
-    pub(super) kind: ResidencyKind,
+    pub(super) is_rolling_prefetch: bool,
     pub(super) in_flight: Vec<TicketLease>,
     pub(super) active_readers: u32,
     pub(super) leaked: bool,
@@ -75,12 +71,12 @@ impl CachedSpan {
         storage: TierStorage,
         nbytes: usize,
         lru_generation: u64,
-        kind: ResidencyKind,
+        is_rolling_prefetch: bool,
     ) -> Self {
         Self {
             storage,
             nbytes,
-            kind,
+            is_rolling_prefetch,
             in_flight: Vec::new(),
             active_readers: 0,
             leaked: false,
@@ -153,7 +149,7 @@ pub(super) struct LiveEntry {
     pub(super) placement: PlacementHint,
     pub(super) frequency: u8,
     pub(super) residency: Option<CachedSpan>,
-    pub(super) dedup_key: Option<FileTensorKey>,
+    pub(super) dedup_key: Option<FileTensorIdentity>,
 }
 
 /// Unified per-entry state: `Live` (registered, optionally cached) vs `Unregistering`.
@@ -195,28 +191,24 @@ impl EntryState {
         }
     }
 
+    /// Eviction priority bucket: `0` = rolling prefetch, `1..=8` = cached (`1 + frequency`).
     #[inline]
-    pub(super) fn eviction_frequency(&self) -> u8 {
+    pub(super) fn eviction_priority(&self) -> u8 {
         match self {
-            Self::Live(entry)
-                if entry
-                    .residency
-                    .as_ref()
-                    .is_some_and(|s| s.kind == ResidencyKind::Cached) =>
-            {
-                entry.frequency
-            }
-            _ => 0,
+            Self::Live(entry) => match &entry.residency {
+                Some(span) if span.is_rolling_prefetch => 0,
+                _ => 1 + entry.frequency,
+            },
+            Self::Unregistering(span) => u8::from(!span.is_rolling_prefetch),
         }
     }
 }
 
-/// Lazy LRU queue + exact per-frequency and rolling-prefetch byte accounting for one tier.
+/// Lazy LRU queue + exact per-priority byte accounting (`0` = prefetch, `1..=8` = cached).
 pub(super) struct TierAccounting {
     pub(super) lru: VecDeque<(EntryId, u64)>,
     pub(super) num_live: usize,
-    pub(super) frequency_bytes: [usize; FREQUENCY_TABLE_LEN],
-    pub(super) prefetch_bytes: usize,
+    pub(super) priority_bytes: [usize; PRIORITY_TABLE_LEN],
 }
 
 impl TierAccounting {
@@ -224,55 +216,33 @@ impl TierAccounting {
         Self {
             lru: VecDeque::new(),
             num_live: 0,
-            frequency_bytes: [0; FREQUENCY_TABLE_LEN],
-            prefetch_bytes: 0,
+            priority_bytes: [0; PRIORITY_TABLE_LEN],
         }
     }
 
-    pub(super) fn push_live(
-        &mut self,
-        id: EntryId,
-        lru_gen: u64,
-        bytes: usize,
-        kind: ResidencyKind,
-        freq: u8,
-    ) {
+    pub(super) fn push_live(&mut self, id: EntryId, lru_gen: u64, bytes: usize, priority: u8) {
         self.lru.push_back((id, lru_gen));
         self.num_live += 1;
-        match kind {
-            ResidencyKind::Cached => self.frequency_bytes[freq as usize] += bytes,
-            ResidencyKind::RollingPrefetch => self.prefetch_bytes += bytes,
-        }
+        self.priority_bytes[priority as usize] += bytes;
     }
 
-    pub(super) fn remove_live(&mut self, bytes: usize, kind: ResidencyKind, freq: u8) {
+    pub(super) fn remove_live(&mut self, bytes: usize, priority: u8) {
         self.num_live = self.num_live.saturating_sub(1);
-        match kind {
-            ResidencyKind::Cached => {
-                self.frequency_bytes[freq as usize] =
-                    self.frequency_bytes[freq as usize].saturating_sub(bytes);
-            }
-            ResidencyKind::RollingPrefetch => {
-                self.prefetch_bytes = self.prefetch_bytes.saturating_sub(bytes);
-            }
-        }
+        self.priority_bytes[priority as usize] =
+            self.priority_bytes[priority as usize].saturating_sub(bytes);
     }
 
-    pub(super) fn move_frequency_bytes(&mut self, bytes: usize, old_freq: u8, new_freq: u8) {
-        if old_freq != new_freq {
-            self.frequency_bytes[old_freq as usize] =
-                self.frequency_bytes[old_freq as usize].saturating_sub(bytes);
-            self.frequency_bytes[new_freq as usize] += bytes;
+    pub(super) fn move_priority_bytes(&mut self, bytes: usize, old_priority: u8, new_priority: u8) {
+        if old_priority != new_priority {
+            self.priority_bytes[old_priority as usize] =
+                self.priority_bytes[old_priority as usize].saturating_sub(bytes);
+            self.priority_bytes[new_priority as usize] += bytes;
         }
     }
 
     #[inline]
-    pub(super) fn eligible_bytes(&self, max_freq: usize, prefetch_only: bool) -> usize {
-        if prefetch_only {
-            self.prefetch_bytes
-        } else {
-            self.prefetch_bytes + self.frequency_bytes[..=max_freq].iter().sum::<usize>()
-        }
+    pub(super) fn eligible_bytes(&self, max_priority: u8) -> usize {
+        self.priority_bytes[..=max_priority as usize].iter().sum()
     }
 
     pub(super) fn needs_compact(&self) -> bool {
@@ -349,7 +319,7 @@ pub(in crate::host_store) struct UnpublishedSpan {
     pub(in crate::host_store) id: EntryId,
     pub(super) storage: TierStorage,
     pub(in crate::host_store) nbytes: usize,
-    pub(super) kind: ResidencyKind,
+    pub(super) is_rolling_prefetch: bool,
     pub(in crate::host_store) destination: *mut u8,
     pub(in crate::host_store) registered: RegisteredEntry,
 }

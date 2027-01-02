@@ -17,7 +17,7 @@ use super::super::state_map::{
     HostStateMap, PendingStateExchange, StateBounceBuffer, StateExchangeScratch,
 };
 use super::super::{EntryId, EntrySpan, HostStore};
-use super::wire::{BounceLayout, SlotView, parse_mailbox_fault};
+use super::wire::{BounceLayout, SlotLayout, SlotView, parse_mailbox_fault};
 use crate::error::{LoaderError, Result};
 use crate::gpu_ffi::MappedHostBuffer;
 use crate::row_store::RowStore;
@@ -134,13 +134,8 @@ pub(super) struct SharedState {
     pub(super) store: Option<Arc<HostStore>>,
     pub(super) ring_host_pointer: usize,
     pub(super) num_slots: usize,
-    pub(super) max_entries: usize,
     pub(super) max_slabs: usize,
-    pub(super) offset_evict_entries: usize,
-    pub(super) offset_promoted_flags: usize,
-    pub(super) offset_source_pointers: usize,
-    pub(super) offset_destination_pointers: usize,
-    pub(super) slot_stride_bytes: usize,
+    pub(super) layout: SlotLayout,
     pub(super) offset_fault: usize,
     pub(super) bounce_fetch: BounceLayout,
     pub(super) bounce_evict: Option<BounceLayout>,
@@ -203,14 +198,10 @@ impl SharedState {
 
     #[inline]
     pub(super) fn get_slot_view(&self, slot_index: usize) -> SlotView {
-        SlotView::from_parts(
-            self.ring_host_pointer + slot_index * self.slot_stride_bytes,
-            self.offset_evict_entries,
-            self.offset_promoted_flags,
-            self.offset_source_pointers,
-            self.offset_destination_pointers,
-            self.max_entries,
-        )
+        SlotView {
+            base: self.ring_host_pointer + slot_index * self.layout.slot_stride_bytes,
+            layout: self.layout,
+        }
     }
 
     /// Return the 64B-aligned GPU->CPU fault trailer atomic at `ring[offset_fault]`.
@@ -360,8 +351,8 @@ unsafe fn wait_for_done_sequence(
 
 pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
     let mut expected_sequence: i64 = 1;
-    let mut fetch_entries = Vec::with_capacity(shared.max_entries);
-    let mut evict_entries = Vec::with_capacity(shared.max_entries);
+    let mut fetch_entries = Vec::with_capacity(shared.layout.max_entries);
+    let mut evict_entries = Vec::with_capacity(shared.layout.max_entries);
     let mut weight_batch_ids: Vec<EntryId> = Vec::new();
     let mut row_scratch = RowTableScratch::default();
     let mut state_scratch = StateExchangeScratch::new();
@@ -415,8 +406,8 @@ pub(super) fn run_worker_loop(shared: Arc<SharedState>) {
             if raw_fetch < 0
                 || raw_evict < 0
                 || raw_slabs <= 0
-                || (raw_fetch as usize) > shared.max_entries
-                || (raw_evict as usize) > shared.max_entries
+                || (raw_fetch as usize) > shared.layout.max_entries
+                || (raw_evict as usize) > shared.layout.max_entries
                 || (raw_slabs as usize) > shared.max_slabs
             {
                 return Err(LoaderError::InvalidArgument(format!(

@@ -1,63 +1,18 @@
 //! PyO3 bindings for `SafetensorsIndex`, `FileTensor`, and `FileTensorIdentity`.
 
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use piper_loader_core::{FileSegment, FileTensor, SafetensorsIndex};
+use piper_loader_core::{FileTensor, FileTensorIdentity, SafetensorsIndex};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use crate::{to_python_error, validate_host_pointer_range};
 
 /// Zero-copy OS-identity key for `FileTensor` deduplication and tied-weight equivalence.
-///
-/// Compares OS file identity `(identity_high, identity_low, size_bytes, modified_nanoseconds)`
-/// plus `(layout, nbytes)` per segment while ignoring filesystem path spellings/symlinks.
 #[pyclass(name = "FileTensorIdentity", frozen, eq, hash)]
-#[derive(Clone)]
-pub(crate) struct PyFileTensorIdentity {
-    segments: Arc<[FileSegment]>,
-}
-
-impl PartialEq for PyFileTensorIdentity {
-    fn eq(&self, other: &Self) -> bool {
-        if Arc::ptr_eq(&self.segments, &other.segments) {
-            return true;
-        }
-        self.segments.len() == other.segments.len()
-            && self
-                .segments
-                .iter()
-                .zip(other.segments.iter())
-                .all(|(lhs, rhs)| {
-                    lhs.fingerprint.identity_high == rhs.fingerprint.identity_high
-                        && lhs.fingerprint.identity_low == rhs.fingerprint.identity_low
-                        && lhs.fingerprint.size_bytes == rhs.fingerprint.size_bytes
-                        && lhs.fingerprint.modified_nanoseconds
-                            == rhs.fingerprint.modified_nanoseconds
-                        && lhs.nbytes == rhs.nbytes
-                        && lhs.layout == rhs.layout
-                })
-    }
-}
-
-impl Eq for PyFileTensorIdentity {}
-
-impl Hash for PyFileTensorIdentity {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.segments.len().hash(state);
-        for segment in self.segments.iter() {
-            segment.fingerprint.identity_high.hash(state);
-            segment.fingerprint.identity_low.hash(state);
-            segment.fingerprint.size_bytes.hash(state);
-            segment.fingerprint.modified_nanoseconds.hash(state);
-            segment.layout.hash(state);
-            segment.nbytes.hash(state);
-        }
-    }
-}
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PyFileTensorIdentity(FileTensorIdentity);
 
 #[pyclass(name = "FileTensor", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -109,9 +64,7 @@ impl PyFileTensor {
     /// Canonical segment-level OS identity for tied-weight/meta-cache equivalence.
     #[getter]
     fn identity(&self) -> PyFileTensorIdentity {
-        PyFileTensorIdentity {
-            segments: Arc::clone(&self.inner.segments),
-        }
+        PyFileTensorIdentity(self.inner.identity())
     }
 
     #[staticmethod]

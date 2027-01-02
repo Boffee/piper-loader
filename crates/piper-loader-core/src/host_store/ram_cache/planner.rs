@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::chunk_arena::{ChunkArena, ChunkSpan};
 use super::eviction::contains_sorted;
-use super::{EntryState, RamCache, RamTier, ResidencyKind, TierStorage};
+use super::{EntryState, LiveEntry, RamCache, RamTier, TierStorage};
 use crate::host_memory::{SPAN_ALIGNMENT, checked_align_span};
 use crate::host_store::EntryId;
 use crate::host_store::entry::PlacementHint;
@@ -29,6 +29,30 @@ fn is_midpoint_selected(
             .is_some_and(|diff| diff * 2 > weight * total)
 }
 
+#[inline]
+fn aligned_fitting_bytes(entry: &LiveEntry, max_tier_bytes: usize) -> Option<usize> {
+    let nbytes = entry.backing.nbytes();
+    if nbytes == 0 {
+        return None;
+    }
+    let aligned = checked_align_span(nbytes)?;
+    ChunkArena::compute_min_chunk_bytes(aligned)
+        .is_some_and(|min_chunk| min_chunk <= max_tier_bytes)
+        .then_some(aligned)
+}
+
+fn filter_overflow(demand: &[usize], mut bins: Vec<usize>, effective_max: usize) -> Vec<usize> {
+    let mut overflow = Vec::new();
+    for &size in demand {
+        if let Some(bin) = bins.iter_mut().find(|b| **b >= size) {
+            *bin -= size;
+        } else if ChunkArena::compute_min_chunk_bytes(size).is_some_and(|m| m <= effective_max) {
+            overflow.push(size);
+        }
+    }
+    overflow
+}
+
 type ReclaimableChunkEntries = HashMap<usize, Vec<(EntryId, ChunkSpan, u64)>>;
 
 struct TierReclaimPlan {
@@ -44,11 +68,11 @@ struct WeightedTierGroup {
 }
 
 impl RamCache {
-    fn collect_pinned_demand(&self, ids: &[EntryId]) -> (Vec<(usize, usize)>, Vec<EntryId>) {
+    fn collect_pinned_demand(&self, ids: &[EntryId]) -> (Vec<usize>, Vec<EntryId>) {
         let mut unique_ids = ids.to_vec();
         unique_ids.sort_unstable();
         unique_ids.dedup();
-        let mut demand_map: HashMap<usize, usize> = HashMap::new();
+        let mut demand = Vec::new();
         for &id in &unique_ids {
             let Some(entry) = self.get_live(id) else {
                 continue;
@@ -63,16 +87,13 @@ impl RamCache {
                 continue;
             }
             if let Some(aligned) = checked_align_span(entry.backing.nbytes()) {
-                *demand_map.entry(aligned).or_default() += 1;
+                demand.push(aligned);
             }
         }
         if let Some(best_disk) = self.collect_largest_disk_prefetch_group(&unique_ids) {
-            for aligned in best_disk {
-                *demand_map.entry(aligned).or_default() += 1;
-            }
+            demand.extend(best_disk);
         }
-        let mut demand: Vec<(usize, usize)> = demand_map.into_iter().collect();
-        demand.sort_unstable_by_key(|pair| std::cmp::Reverse(pair.0));
+        demand.sort_unstable_by(|a, b| b.cmp(a));
         (demand, unique_ids)
     }
 
@@ -89,26 +110,19 @@ impl RamCache {
                     if !seen.insert(id) || !contains_sorted(target_ids, id) {
                         continue;
                     }
-                    let Some(entry) = self.get_live(id) else {
+                    let Some(aligned) = self
+                        .get_live(id)
+                        .filter(|e| {
+                            e.placement.is_disk()
+                                && !e
+                                    .residency
+                                    .as_ref()
+                                    .is_some_and(|s| s.tier() == RamTier::Pinned)
+                        })
+                        .and_then(|e| aligned_fitting_bytes(e, effective_max))
+                    else {
                         continue;
                     };
-                    if !entry.placement.is_disk()
-                        || entry.backing.nbytes() == 0
-                        || entry
-                            .residency
-                            .as_ref()
-                            .is_some_and(|s| s.tier() == RamTier::Pinned)
-                    {
-                        continue;
-                    }
-                    let Some(aligned) = checked_align_span(entry.backing.nbytes()) else {
-                        continue;
-                    };
-                    if ChunkArena::compute_min_chunk_bytes(aligned)
-                        .is_none_or(|min_chunk| min_chunk > effective_max)
-                    {
-                        continue;
-                    }
                     total = total.saturating_add(aligned);
                     sizes.push(aligned);
                 }
@@ -124,7 +138,7 @@ impl RamCache {
         debug_assert!(exclude_ids.is_sorted());
         let mut entries: ReclaimableChunkEntries = HashMap::new();
         for (&id, state) in &mut self.entries {
-            if contains_sorted(exclude_ids, id) || state.eviction_frequency() != 0 {
+            if contains_sorted(exclude_ids, id) || state.eviction_priority() > 1 {
                 continue;
             }
             let Some(span) = state.residency_mut() else {
@@ -154,8 +168,9 @@ impl RamCache {
             return Vec::new();
         }
         let mut reclaimable = self.collect_reclaimable_pinned(&exclude_ids);
-        let plan_overflow = |arena: &ChunkArena, entries: &ReclaimableChunkEntries| {
-            arena.plan_reserve_overflow(&demand, |idx, runs| {
+        let effective_max = self.pinned.arena.effective_max_bytes();
+        let compute_overflow = |arena: &ChunkArena, entries: &ReclaimableChunkEntries| {
+            let bins = arena.collect_reclaimable_bins(|idx, runs| {
                 if let Some(chunk_entries) = entries.get(&idx) {
                     runs.extend(
                         chunk_entries
@@ -163,67 +178,61 @@ impl RamCache {
                             .map(|&(_, s, _)| (s.offset(), s.allocated_bytes())),
                     );
                 }
-            })
+            });
+            filter_overflow(&demand, bins, effective_max)
         };
 
-        let overflow = plan_overflow(&self.pinned.arena, &reclaimable);
+        let overflow = compute_overflow(&self.pinned.arena, &reclaimable);
         if overflow.is_empty() {
             return Vec::new();
         }
-        let headroom = self.pinned.arena.current_headroom();
-        let (base_caps, remaining) = self
-            .pinned
-            .arena
-            .pack_chunk_capacities_into_budget(&overflow, headroom);
+        let headroom = self.pinned.arena.headroom();
+        let (base_caps, remaining) = self.pinned.arena.pack_fresh_chunks(&overflow, headroom);
         if remaining.is_empty() {
             return base_caps;
         }
 
-        let base_packed: usize = base_caps.iter().sum();
-        let effective_max = self.pinned.arena.effective_max_bytes();
-        let empty_chunks = self.pinned.arena.collect_empty_chunks();
-        let mut cooled_chunks: Vec<(u64, usize, usize)> = reclaimable
-            .iter()
-            .filter_map(|(&idx, entries)| {
-                let (mut freed, mut min_gen) = (0usize, u64::MAX);
-                for &(_, span, lru_gen) in entries {
-                    freed = freed.saturating_add(span.allocated_bytes());
-                    min_gen = min_gen.min(lru_gen);
-                }
-                let reclaimed = self
-                    .pinned
-                    .arena
-                    .compute_reclaim_bytes_if_emptied(idx, freed);
-                (reclaimed > 0).then_some((min_gen, idx, reclaimed))
-            })
+        // Unified reclaim order: empty chunks first `(0, size, idx)`, then cooled chunks by LRU.
+        let mut reclaimable_chunks: Vec<(u64, usize, usize)> = self
+            .pinned
+            .arena
+            .iter_chunks()
+            .filter_map(|(idx, cap, used)| (used == 0).then_some((0, cap, idx)))
             .collect();
-        cooled_chunks.sort_unstable_by_key(|&(lru_gen, idx, _)| (lru_gen, idx));
+        for (&idx, entries) in &reclaimable {
+            let freed: usize = entries.iter().map(|&(_, s, _)| s.allocated_bytes()).sum();
+            let reclaimed = self
+                .pinned
+                .arena
+                .compute_reclaim_bytes_if_emptied(idx, freed);
+            if reclaimed > 0 {
+                let min_gen = entries.iter().map(|&(_, _, g)| g).min().unwrap_or(u64::MAX);
+                reclaimable_chunks.push((min_gen, reclaimed, idx));
+            }
+        }
+        reclaimable_chunks.sort_unstable();
 
-        let chosen = remaining.iter().find_map(|&(size, rem_count)| {
+        let base_packed: usize = base_caps.iter().sum();
+        let mut prev_size = None;
+        let chosen = remaining.iter().find_map(|&size| {
+            if prev_size == Some(size) {
+                return None;
+            }
+            prev_size = Some(size);
             let min_chunk = ChunkArena::compute_min_chunk_bytes(size)?;
-            let empty_below: usize = empty_chunks
+            let total_below: usize = reclaimable_chunks
                 .iter()
-                .filter(|&&(sz, _)| sz < min_chunk)
-                .map(|&(sz, _)| sz)
+                .filter(|&&(_, sz, _)| sz < min_chunk)
+                .map(|&(_, sz, _)| sz)
                 .sum();
-            let cooled_below: usize = cooled_chunks
-                .iter()
-                .filter(|&&(_, _, sz)| sz < min_chunk)
-                .map(|&(_, _, sz)| sz)
-                .sum();
-            let total_below = empty_below.saturating_add(cooled_below);
             if total_below == 0 || headroom.saturating_add(total_below) < min_chunk {
                 return None;
             }
             let max_headroom = headroom.saturating_add(total_below).min(effective_max);
-            let (best_caps, next_rem) = self
-                .pinned
-                .arena
-                .pack_chunk_capacities_into_budget(&overflow, max_headroom);
-            let next_count = next_rem
-                .iter()
-                .find(|&&(s, _)| s == size)
-                .map_or(0, |&(_, c)| c);
+            let (best_caps, next_rem) =
+                self.pinned.arena.pack_fresh_chunks(&overflow, max_headroom);
+            let rem_count = remaining.iter().filter(|&&s| s == size).count();
+            let next_count = next_rem.iter().filter(|&&s| s == size).count();
             let target_headroom: usize = best_caps.iter().sum();
             (next_count < rem_count && target_headroom > base_packed)
                 .then_some((min_chunk, target_headroom))
@@ -232,23 +241,14 @@ impl RamCache {
         let Some((min_chunk, target_headroom)) = chosen else {
             return base_caps;
         };
-        for &(sz, idx) in &empty_chunks {
-            if self.pinned.arena.current_headroom() >= target_headroom {
+        for &(_, sz, idx) in &reclaimable_chunks {
+            if self.pinned.arena.headroom() >= target_headroom {
                 break;
             }
-            if sz < min_chunk {
-                self.pinned
-                    .arena
-                    .remove_empty_chunk(idx, &mut self.pinned.retired);
+            if sz >= min_chunk {
+                continue;
             }
-        }
-        for &(_, idx, sz) in &cooled_chunks {
-            if self.pinned.arena.current_headroom() >= target_headroom {
-                break;
-            }
-            if sz < min_chunk
-                && let Some(entries) = reclaimable.remove(&idx)
-            {
+            if let Some(entries) = reclaimable.remove(&idx) {
                 for (victim_id, _, _) in entries {
                     if self
                         .evict_pinned_to_pageable(victim_id, true, &exclude_ids, 0)
@@ -257,16 +257,16 @@ impl RamCache {
                         self.evict_cached(victim_id);
                     }
                 }
-                self.pinned
-                    .arena
-                    .remove_empty_chunk(idx, &mut self.pinned.retired);
             }
+            self.pinned
+                .arena
+                .remove_empty_chunk(idx, &mut self.pinned.retired);
         }
         self.compact_lru_if_needed(RamTier::Pinned);
-        let updated = plan_overflow(&self.pinned.arena, &reclaimable);
+        let updated = compute_overflow(&self.pinned.arena, &reclaimable);
         self.pinned
             .arena
-            .pack_chunk_capacities_into_budget(&updated, self.pinned.arena.current_headroom())
+            .pack_fresh_chunks(&updated, self.pinned.arena.headroom())
             .0
     }
 
@@ -306,7 +306,7 @@ impl RamCache {
             .entries
             .iter_mut()
             .filter_map(|(&id, state)| {
-                if state.eviction_frequency() != 0 {
+                if state.eviction_priority() > 1 {
                     return None;
                 }
                 let target = state
@@ -366,18 +366,15 @@ impl RamCache {
                         continue;
                     }
                     ids.push(id);
-                    let nbytes = entry.backing.nbytes();
-                    if nbytes == 0 {
+                    if entry.backing.nbytes() == 0 {
                         continue;
                     }
-                    if let Some(aligned) = checked_align_span(nbytes) {
+                    if let Some(aligned) = aligned_fitting_bytes(entry, max_tier_bytes) {
                         weight += (aligned / SPAN_ALIGNMENT) as u128;
-                        if ChunkArena::compute_min_chunk_bytes(aligned)
-                            .is_none_or(|m| m > max_tier_bytes)
-                        {
-                            all_fit = false;
-                        }
                     } else {
+                        if let Some(aligned) = checked_align_span(entry.backing.nbytes()) {
+                            weight += (aligned / SPAN_ALIGNMENT) as u128;
+                        }
                         all_fit = false;
                     }
                 }
@@ -570,21 +567,18 @@ impl RamCache {
             if !seen.insert(id) {
                 continue;
             }
-            let Some(entry) = self.get_live(id).filter(|e| e.backing.nbytes() > 0) else {
+            let Some(entry) = self.get_live(id) else {
                 continue;
             };
-            let Some(aligned) = checked_align_span(entry.backing.nbytes()) else {
+            let Some(aligned) = aligned_fitting_bytes(entry, max_tier) else {
                 continue;
             };
-            if ChunkArena::compute_min_chunk_bytes(aligned).is_none_or(|m| m > max_tier) {
-                continue;
-            }
             let in_ram = entry.residency.is_some();
             if entry.placement != PlacementHint::DiskRolling {
                 if entry
                     .residency
                     .as_ref()
-                    .is_some_and(|s| s.kind == ResidencyKind::Cached)
+                    .is_some_and(|s| !s.is_rolling_prefetch)
                 {
                     continue;
                 }

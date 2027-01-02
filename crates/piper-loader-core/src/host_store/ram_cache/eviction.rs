@@ -4,18 +4,23 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::chunk_arena::{ChunkArena, ChunkSpan};
-use super::{CacheStep, EntryState, RamCache, RamTier, ResidencyKind, TierStorage};
+use super::{CacheStep, EntryState, RamCache, RamTier, TierStorage};
 use crate::error::Result;
 use crate::host_memory::{AlignedRegion, checked_align_span};
 use crate::host_store::EntryId;
 
+/// Highest victim priority (`0` = rolling prefetch, `1..=8` = cached `1 + freq`) an incoming
+/// entry with `incoming_frequency` may evict (`None` = allocate into free space only).
 #[inline]
-const fn max_beatable_frequency(incoming: u8, allow_zero_tie: bool) -> Option<u8> {
-    match incoming {
-        0 if allow_zero_tie => Some(0),
+pub(super) const fn max_beatable_priority(
+    incoming_frequency: u8,
+    allow_zero_tie: bool,
+) -> Option<u8> {
+    match incoming_frequency {
+        0 if allow_zero_tie => Some(1),
         0 => None,
-        1 | 2 => Some(0),
-        freq => Some(freq - 2),
+        1 | 2 => Some(1),
+        freq => Some(freq - 1),
     }
 }
 
@@ -30,9 +35,7 @@ pub(super) fn contains_sorted(ids: &[EntryId], target: EntryId) -> bool {
 
 #[derive(Clone, Copy)]
 pub(super) struct EvictionPolicy<'a> {
-    pub(super) incoming_frequency: u8,
-    pub(super) allow_zero_tie: bool,
-    pub(super) prefetch_only: bool,
+    pub(super) max_victim_priority: Option<u8>,
     pub(super) allow_new_chunk: bool,
     pub(super) gpu_api_allowed: bool,
     pub(super) exclude: &'a [EntryId],
@@ -105,18 +108,27 @@ impl ChunkEvictionState {
 }
 
 impl RamCache {
-    pub(super) fn collect_shrink_victims(&mut self, tier: RamTier) -> Result<Vec<EntryId>> {
+    pub(super) fn collect_idle_victims_sorted(
+        &mut self,
+        tier: RamTier,
+        gpu_api_allowed: bool,
+        exclude: &[EntryId],
+    ) -> Result<Vec<EntryId>> {
+        debug_assert!(exclude.is_sorted());
         let mut candidates = Vec::new();
         for (&id, state) in &mut self.entries {
-            let freq = state.eviction_frequency();
+            if contains_sorted(exclude, id) {
+                continue;
+            }
+            let priority = state.eviction_priority();
             if let Some(span) = state.residency_mut()
                 && span.tier() == tier
-                && span.is_idle()?
+                && span.is_idle_mode(gpu_api_allowed)?
             {
-                candidates.push((freq, span.lru_generation, id));
+                candidates.push((priority, span.lru_generation, id));
             }
         }
-        candidates.sort_unstable_by_key(|&(freq, lru_gen, _)| (freq, lru_gen));
+        candidates.sort_unstable_by_key(|&(priority, lru_gen, _)| (priority, lru_gen));
         Ok(candidates.into_iter().map(|(_, _, id)| id).collect())
     }
 
@@ -126,19 +138,14 @@ impl RamCache {
         id: EntryId,
         tier: RamTier,
         lru_gen: u64,
-        max_freq: u8,
-        prefetch_only: bool,
+        max_priority: u8,
     ) -> Option<(usize, Option<ChunkSpan>)> {
         let state = self.entries.get(&id)?;
         let span = state.residency()?;
-        if span.tier() != tier || span.lru_generation != lru_gen {
-            return None;
-        }
-        if prefetch_only {
-            if span.kind != ResidencyKind::RollingPrefetch {
-                return None;
-            }
-        } else if span.kind == ResidencyKind::Cached && state.eviction_frequency() > max_freq {
+        if span.tier() != tier
+            || span.lru_generation != lru_gen
+            || state.eviction_priority() > max_priority
+        {
             return None;
         }
         let chunk_span = match span.storage {
@@ -148,52 +155,41 @@ impl RamCache {
         Some((span.allocated_bytes(), chunk_span))
     }
 
-    /// Plan idle LRU victims in `RamTier::Pageable` (O(1) exit when `prefetch_only && prefetch_bytes == 0`).
-    pub(super) fn plan_pageable_evictions(
+    /// Scan `tier`'s LRU queue for idle victims with `eviction_priority <= max_victim_priority`
+    /// (O(1) exit when `eligible_bytes == 0` or `< min_free`).
+    fn scan_lru_victims(
         &mut self,
-        aligned_need: usize,
+        tier: RamTier,
+        min_free: usize,
         policy: EvictionPolicy<'_>,
-        extra_headroom: usize,
+        mut on_idle: impl FnMut(
+            &Self,
+            EntryId,
+            usize,
+            Option<ChunkSpan>,
+            usize,
+            &mut Vec<EntryId>,
+        ) -> Option<Vec<EntryId>>,
     ) -> Result<Option<Vec<EntryId>>> {
         debug_assert!(policy.exclude.is_sorted());
-        let Some(max_freq) =
-            max_beatable_frequency(policy.incoming_frequency, policy.allow_zero_tie)
-        else {
+        let Some(max_priority) = policy.max_victim_priority else {
             return Ok(None);
         };
-        if aligned_need > self.pageable.max_bytes {
-            return Ok(None);
-        }
-        let min_free = self
-            .pageable
-            .used_bytes
-            .saturating_add(aligned_need)
-            .saturating_sub(self.pageable.max_bytes.saturating_add(extra_headroom));
-        if min_free == 0 {
-            return Ok(Some(Vec::new()));
-        }
-        let mut remaining = self
-            .pageable
-            .accounting
-            .eligible_bytes(max_freq as usize, policy.prefetch_only);
-        if remaining < min_free {
+        let lru_len = self.get_accounting(tier).lru.len();
+        let mut remaining = self.get_accounting(tier).eligible_bytes(max_priority);
+        if remaining == 0 || remaining < min_free {
             return Ok(None);
         }
 
         let (mut victims, mut freed) = (Vec::new(), 0usize);
-        for i in 0..self.pageable.accounting.lru.len() {
+        for i in 0..lru_len {
             #[cfg(test)]
-            if policy.prefetch_only {
+            if max_priority == 0 {
                 self.prefetch_eviction_lru_scans += 1;
             }
-            let (id, lru_gen) = self.pageable.accounting.lru[i];
-            let Some((bytes, _)) = self.qualifies_victim(
-                id,
-                RamTier::Pageable,
-                lru_gen,
-                max_freq,
-                policy.prefetch_only,
-            ) else {
+            let (id, lru_gen) = self.get_accounting(tier).lru[i];
+            let Some((bytes, chunk_span)) = self.qualifies_victim(id, tier, lru_gen, max_priority)
+            else {
                 continue;
             };
             remaining = remaining.saturating_sub(bytes);
@@ -207,8 +203,8 @@ impl RamCache {
             if idle {
                 freed = freed.saturating_add(bytes);
                 victims.push(id);
-                if freed >= min_free {
-                    return Ok(Some(victims));
+                if let Some(done) = on_idle(self, id, bytes, chunk_span, freed, &mut victims) {
+                    return Ok(Some(done));
                 }
             }
             if remaining == 0 || freed.saturating_add(remaining) < min_free {
@@ -218,19 +214,36 @@ impl RamCache {
         Ok(None)
     }
 
-    /// Plan idle LRU victims in `RamTier::Pinned` proven to yield a contiguous run `>= aligned_need`
-    /// or fresh chunk capacity (O(1) exit when `prefetch_only && prefetch_bytes == 0`).
+    pub(super) fn plan_pageable_evictions(
+        &mut self,
+        aligned_need: usize,
+        policy: EvictionPolicy<'_>,
+        extra_headroom: usize,
+    ) -> Result<Option<Vec<EntryId>>> {
+        if aligned_need > self.pageable.max_bytes {
+            return Ok(None);
+        }
+        let min_free = self
+            .pageable
+            .used_bytes
+            .saturating_add(aligned_need)
+            .saturating_sub(self.pageable.max_bytes.saturating_add(extra_headroom));
+        if min_free == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        self.scan_lru_victims(
+            RamTier::Pageable,
+            min_free,
+            policy,
+            |_, _, _, _, freed, victims| (freed >= min_free).then(|| std::mem::take(victims)),
+        )
+    }
+
     pub(super) fn plan_pinned_evictions(
         &mut self,
         aligned_need: usize,
         policy: EvictionPolicy<'_>,
     ) -> Result<Option<Vec<EntryId>>> {
-        debug_assert!(policy.exclude.is_sorted());
-        let Some(max_freq) =
-            max_beatable_frequency(policy.incoming_frequency, policy.allow_zero_tie)
-        else {
-            return Ok(None);
-        };
         let max_bytes = self.pinned.arena.max_bytes();
         if aligned_need > max_bytes {
             return Ok(None);
@@ -241,16 +254,7 @@ impl RamCache {
             .used_bytes()
             .saturating_add(aligned_need)
             .saturating_sub(max_bytes);
-        let mut remaining = self
-            .pinned
-            .accounting
-            .eligible_bytes(max_freq as usize, policy.prefetch_only);
-        if remaining == 0 || remaining < min_free {
-            return Ok(None);
-        }
-
         let can_grow = policy.allow_new_chunk;
-        let (mut victims, mut freed) = (Vec::new(), 0usize);
         let mut contiguous_ready = self.pinned.arena.has_free_run(aligned_need);
         let mut reclaimed_reserved = if can_grow {
             self.pinned.arena.empty_chunks_bytes()
@@ -259,71 +263,49 @@ impl RamCache {
         };
         let mut per_chunk: HashMap<usize, ChunkEvictionState> = HashMap::new();
 
-        for i in 0..self.pinned.accounting.lru.len() {
-            #[cfg(test)]
-            if policy.prefetch_only {
-                self.prefetch_eviction_lru_scans += 1;
-            }
-            let (id, lru_gen) = self.pinned.accounting.lru[i];
-            let Some((bytes, Some(span))) =
-                self.qualifies_victim(id, RamTier::Pinned, lru_gen, max_freq, policy.prefetch_only)
-            else {
-                continue;
-            };
-            remaining = remaining.saturating_sub(bytes);
-            let idle = !contains_sorted(policy.exclude, id)
-                && self
-                    .entries
-                    .get_mut(&id)
-                    .and_then(EntryState::residency_mut)
-                    .expect("checked cached")
-                    .is_idle_mode(policy.gpu_api_allowed)?;
-            if !idle {
-                if remaining == 0 || freed.saturating_add(remaining) < min_free {
-                    break;
-                }
-                continue;
-            }
-
-            freed = freed.saturating_add(bytes);
-            victims.push(id);
-            let arena = &self.pinned.arena;
-            let chunk_index = span.chunk_index();
-            if !contiguous_ready || can_grow {
-                let state = per_chunk.entry(chunk_index).or_default();
-                state.freed_bytes = state.freed_bytes.saturating_add(bytes);
-                if !contiguous_ready && arena.get_chunk_capacity(chunk_index) >= aligned_need {
-                    state.candidates.push((span, id));
-                    let (run_start, run_end) = state.insert_coalesced_run(arena, chunk_index, span);
-                    if run_end - run_start >= aligned_need {
-                        if let Some(winning) =
-                            state.select_winning_victims(run_start, run_end, aligned_need, min_free)
-                        {
-                            return Ok(Some(winning));
+        self.scan_lru_victims(
+            RamTier::Pinned,
+            min_free,
+            policy,
+            |cache, id, bytes, chunk_span, freed, victims| {
+                let arena = &cache.pinned.arena;
+                let span = chunk_span.expect("pinned victim has ChunkSpan");
+                let chunk_index = span.chunk_index();
+                if !contiguous_ready || can_grow {
+                    let state = per_chunk.entry(chunk_index).or_default();
+                    state.freed_bytes = state.freed_bytes.saturating_add(bytes);
+                    if !contiguous_ready && arena.get_chunk_capacity(chunk_index) >= aligned_need {
+                        state.candidates.push((span, id));
+                        let (run_start, run_end) =
+                            state.insert_coalesced_run(arena, chunk_index, span);
+                        if run_end - run_start >= aligned_need {
+                            if let Some(winning) = state.select_winning_victims(
+                                run_start,
+                                run_end,
+                                aligned_need,
+                                min_free,
+                            ) {
+                                return Some(winning);
+                            }
+                            contiguous_ready = true;
                         }
-                        contiguous_ready = true;
+                    }
+                    if can_grow && !state.emptied {
+                        let reclaimed =
+                            arena.compute_reclaim_bytes_if_emptied(chunk_index, state.freed_bytes);
+                        if reclaimed > 0 {
+                            state.emptied = true;
+                            reclaimed_reserved = reclaimed_reserved.saturating_add(reclaimed);
+                        }
                     }
                 }
-                if can_grow && !state.emptied {
-                    let reclaimed =
-                        arena.compute_reclaim_bytes_if_emptied(chunk_index, state.freed_bytes);
-                    if reclaimed > 0 {
-                        state.emptied = true;
-                        reclaimed_reserved = reclaimed_reserved.saturating_add(reclaimed);
-                    }
-                }
-            }
-            if freed >= min_free
-                && (contiguous_ready
-                    || (can_grow && arena.can_grow_after_reclaim(aligned_need, reclaimed_reserved)))
-            {
-                return Ok(Some(victims));
-            }
-            if remaining == 0 {
-                break;
-            }
-        }
-        Ok(None)
+                (freed >= min_free
+                    && (contiguous_ready
+                        || (can_grow
+                            && arena.can_grow_after_reclaim(aligned_need, reclaimed_reserved))))
+                .then(|| std::mem::take(victims))
+            },
+        )
     }
 
     /// Single-copy `pinned -> pageable` demotion using per-entry `AlignedRegion` (zero `deferred_demotes`).
@@ -334,28 +316,28 @@ impl RamCache {
         exclude: &[EntryId],
         extra_pageable_headroom: usize,
     ) -> Result<()> {
-        let Some((nbytes, freq, kind, is_live)) = self.entries.get(&victim_id).and_then(|s| {
-            let span = s.residency()?;
-            (span.tier() == RamTier::Pinned).then(|| {
-                (
-                    span.nbytes,
-                    s.eviction_frequency(),
-                    span.kind,
-                    s.live().is_some(),
-                )
+        let Some((nbytes, freq, is_rolling_prefetch, is_live)) =
+            self.entries.get(&victim_id).and_then(|s| {
+                let span = s.residency()?;
+                (span.tier() == RamTier::Pinned).then(|| {
+                    (
+                        span.nbytes,
+                        s.live().map_or(0, |e| e.frequency),
+                        span.is_rolling_prefetch,
+                        s.live().is_some(),
+                    )
+                })
             })
-        }) else {
+        else {
             return Ok(());
         };
-        if kind == ResidencyKind::RollingPrefetch || !is_live {
+        if is_rolling_prefetch || !is_live {
             self.evict_cached(victim_id);
             return Ok(());
         }
         let region = if self.pageable.aligned_bytes_for(nbytes).is_some() {
             let policy = EvictionPolicy {
-                incoming_frequency: freq,
-                allow_zero_tie: freq == 0,
-                prefetch_only: false,
+                max_victim_priority: max_beatable_priority(freq, freq == 0),
                 allow_new_chunk: true,
                 gpu_api_allowed,
                 exclude,
@@ -391,44 +373,17 @@ impl RamCache {
     }
 
     pub(in crate::host_store) fn trim_pageable_to_budget(&mut self, exclude: &[EntryId]) {
-        debug_assert!(exclude.is_sorted());
         if self.pageable.used_bytes <= self.pageable.max_bytes {
             return;
         }
-        // Bucket non-excluded idle pageable entries by frequency (`0..=MAX_FREQUENCY`) while
-        // scanning `pageable.accounting.lru` in FIFO/LRU order, so we evict lowest-frequency,
-        // oldest-LRU victims first across all frequencies regardless of `excess` magnitude.
-        let mut buckets: [Vec<EntryId>; super::FREQUENCY_TABLE_LEN] =
-            std::array::from_fn(|_| Vec::new());
-        for index in 0..self.pageable.accounting.lru.len() {
-            let (id, lru_gen) = self.pageable.accounting.lru[index];
-            if contains_sorted(exclude, id) {
-                continue;
-            }
-            let Some(state) = self.entries.get_mut(&id) else {
-                continue;
-            };
-            let freq = state.eviction_frequency() as usize;
-            let Some(span) = state.residency_mut() else {
-                continue;
-            };
-            if span.tier() == RamTier::Pageable
-                && span.lru_generation == lru_gen
-                && span.is_idle_no_gpu_api()
-            {
-                buckets[freq].push(id);
-            }
-        }
-        for bucket in buckets {
-            for victim in bucket {
-                if self.pageable.used_bytes <= self.pageable.max_bytes {
-                    break;
-                }
-                self.evict_cached(victim);
-            }
+        let victims = self
+            .collect_idle_victims_sorted(RamTier::Pageable, false, exclude)
+            .expect("gpu_api_allowed=false cannot fail");
+        for victim in victims {
             if self.pageable.used_bytes <= self.pageable.max_bytes {
                 break;
             }
+            self.evict_cached(victim);
         }
         self.compact_lru_if_needed(RamTier::Pageable);
     }

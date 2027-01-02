@@ -83,7 +83,7 @@ handle = "Opaque stream, event, file, or mailbox handle (`MailboxHandle`, `get_c
 hip = "AMD ROCm/HIP runtime backend (`create_hip`, `HIP_HOST_MALLOC_COHERENT`)."
 idle = "Not currently referenced by any in-flight GPU work or stream (`_pick_idle_buffer`, `clear_idle`)."
 keep = "Lifetime retention token holding host buffers alive until GPU completion (`keep_alive`)."
-lock = "Mutual-exclusion lock or lock-held internal invariant (`prune_watermark_locked`, `compact_tier_locked`)."
+lock = "Mutual-exclusion lock or lock-held internal invariant (`prune_completed_locked`, `compact_pinned_locked`)."
 operation = "Discrete I/O, collective, or staging execution unit (`ReadOperation`, `io_operations`, `num_operations`)."
 peer = "Remote GPU device participating in P2P memory access (`peer_device_id`, `can_access_peer`)."
 pending = "Submitted async GPU ticket or staged mailbox exchange not yet completed (`has_pending_tickets`, `drain_pending`)."
@@ -101,7 +101,6 @@ status = "Capture, mailbox, or worker health state (`validate_status`, `STREAM_C
 tag = "Numeric identifier tagging a mailbox target (`tag`, `MAILBOX_OFFSET_TAG`)."
 task = "Unit of work queued on a worker pool (`ErasedTaskCallback`)."
 ticket = "Monotonic GPU completion token tracking an async H2D DMA lifetime (`drain_tickets`, `synchronize_ticket`, `TicketRing`)."
-watermark = "Contiguous monotonic GPU ticket completion boundary (`completed_watermark`, `get_completed_watermark`, `prune_watermark_locked`)."
 
 [checkpoints_tensors_and_adapters]
 adapter = "Additive LoRA/value weight patch merged on GPU (`Adapter`, `AdapterPlan`, `set_adapters`)."

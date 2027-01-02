@@ -843,12 +843,26 @@ fn mailbox_exclusive_state_non_mapped_pinned_release_and_reload_promotion() {
 fn mailbox_exclusive_state_2048_entries_single_doorbell_and_promoted_flags() {
     // Verify exact 64B-aligned wire layout matching `piper_kernels.cache.host_mailbox_specs`
     // at `max_entries = 2048` and exercise per-item `promoted_flags` past the old 256 limit.
+    let l16 = compute_mailbox_slot_layout(16, 1);
     assert_eq!(
-        compute_mailbox_slot_layout(16, 1),
+        (
+            l16.offset_evict_entries,
+            l16.offset_promoted_flags,
+            l16.offset_source_pointers,
+            l16.offset_destination_pointers,
+            l16.slot_stride_bytes,
+        ),
         (320, 384, 448, 576, 704)
     );
+    let l2048 = compute_mailbox_slot_layout(2048, 1);
     assert_eq!(
-        compute_mailbox_slot_layout(2048, 1),
+        (
+            l2048.offset_evict_entries,
+            l2048.offset_promoted_flags,
+            l2048.offset_source_pointers,
+            l2048.offset_destination_pointers,
+            l2048.slot_stride_bytes,
+        ),
         (8448, 16640, 18688, 35072, 51456)
     );
 

@@ -66,12 +66,8 @@ impl RingInner {
 pub(crate) struct TicketRing {
     device_id: i32,
     runtime: Arc<dyn GpuRuntime>,
-    /// Single source of truth for the contiguous completed watermark; mutated exclusively under
-    /// `inner.lock()` (`Relaxed` load / `Release` store) and read lock-free with `Acquire`.
-    completed_watermark: AtomicU64,
     /// Single source of truth for per-slot completion; mutated exclusively under `inner.lock()`
-    /// (`Relaxed` load / `Release` store) and read lock-free with `Acquire` even when an
-    /// unrelated stream holds an older incomplete ticket behind `completed_watermark`.
+    /// (`Relaxed` load / `Release` store) and read lock-free with `Acquire`.
     slot_completed: Vec<AtomicU64>,
     inner: Mutex<RingInner>,
 }
@@ -103,7 +99,6 @@ impl TicketRing {
         Ok(Self {
             device_id,
             runtime,
-            completed_watermark: AtomicU64::new(0),
             slot_completed,
             inner: Mutex::new(RingInner {
                 entries,
@@ -127,7 +122,7 @@ impl TicketRing {
     }
 
     fn lookup_pending_locked(&self, guard: &RingInner, ticket: u64) -> Option<Arc<ManagedEvent>> {
-        if ticket == 0 || ticket <= self.completed_watermark.load(Ordering::Relaxed) {
+        if ticket == 0 {
             return None;
         }
         let index = guard.slot_index(ticket);
@@ -154,39 +149,12 @@ impl TicketRing {
                 }
             }
         }
-        self.advance_completed_watermark_locked(guard);
     }
 
-    /// Advance `completed_watermark` contiguously without skipping older incomplete
-    /// tickets on other streams.
-    fn advance_completed_watermark_locked(&self, guard: &mut RingInner) {
-        let capacity = guard.entries.len();
-        let latest = guard.next_ticket - 1;
-        let initial = self.completed_watermark.load(Ordering::Relaxed);
-        let mut watermark = initial;
-        while watermark < latest {
-            let candidate = watermark + 1;
-            let index = (candidate as usize) % capacity;
-            let entry = &guard.entries[index];
-            if entry.ticket == candidate && !self.is_slot_complete_locked(index, candidate) {
-                break;
-            }
-            watermark = candidate;
-        }
-        if watermark > initial {
-            self.completed_watermark.store(watermark, Ordering::Release);
-        }
-    }
-
-    /// Lock-free, GPU-API-free check returning the highest ticket already known complete
+    /// Lock-free, GPU-API-free check whether `ticket` is already known complete
     /// (safe to call from GPU-API-free host staging workers).
-    #[must_use]
-    pub(crate) fn completed_watermark(&self) -> u64 {
-        self.completed_watermark.load(Ordering::Acquire)
-    }
-
     pub(crate) fn is_known_complete(&self, ticket: u64) -> bool {
-        if ticket == 0 || ticket <= self.completed_watermark.load(Ordering::Acquire) {
+        if ticket == 0 {
             return true;
         }
         let index = (ticket as usize) % self.slot_completed.len();
@@ -206,7 +174,7 @@ impl TicketRing {
             // `is_complete()` under `HostStore::cache.lock()`, and concurrent host
             // staging workers also acquire `HostStore::cache.lock()`.
             let previous_ticket = guard.entries[index].ticket;
-            if previous_ticket > self.completed_watermark.load(Ordering::Relaxed)
+            if previous_ticket > 0
                 && !self.is_slot_complete_locked(index, previous_ticket)
                 && let Some(event) = guard.entries[index].event.clone()
             {
@@ -281,12 +249,6 @@ impl TicketRing {
             Ok(false)
         }
     }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn completed_ticket(&self) -> u64 {
-        self.completed_watermark.load(Ordering::Acquire)
-    }
 }
 
 #[cfg(test)]
@@ -318,8 +280,8 @@ mod tests {
 
         for t in 1..=last {
             ring.synchronize_host(t).unwrap();
+            assert!(ring.is_known_complete(t));
         }
-        assert_eq!(ring.completed_ticket(), last);
         drop(ring);
         assert_eq!(gpu.stats().events_created, gpu.stats().events_destroyed);
     }
@@ -338,12 +300,14 @@ mod tests {
 
         gpu.synchronize_stream(compute_s).unwrap();
         assert!(ring.is_complete(t_compute).unwrap());
-        assert_eq!(ring.completed_ticket(), 0);
+        assert!(ring.is_known_complete(t_compute));
+        assert!(!ring.is_known_complete(t_copy));
         assert!(!ring.is_complete(t_copy).unwrap());
 
         gpu.synchronize_stream(copy_s).unwrap();
         assert!(ring.is_complete(t_copy).unwrap());
-        assert_eq!(ring.completed_ticket(), t_compute);
+        assert!(ring.is_known_complete(t_copy));
+        assert!(ring.is_known_complete(t_compute));
     }
 
     #[test]
@@ -536,12 +500,11 @@ mod tests {
         let ring = TicketRing::new(rt, 4, 0).unwrap();
 
         // 1. Multi-ticket batch on one stream: syncing ONLY the final ticket completes
-        //    all earlier tickets on that stream and advances `completed_watermark`.
+        //    all earlier tickets on that stream lock-free.
         let t1 = ring.stamp(StreamHandle(10)).unwrap();
         let t2 = ring.stamp(StreamHandle(10)).unwrap();
         let t3 = ring.stamp(StreamHandle(10)).unwrap();
         ring.synchronize_host(t3).unwrap();
-        assert_eq!(ring.completed_watermark.load(Ordering::Acquire), t3);
         assert!(ring.is_known_complete(t1));
         assert!(ring.is_known_complete(t2));
         assert!(ring.is_known_complete(t3));
@@ -553,6 +516,5 @@ mod tests {
         ring.synchronize_host(s1_new).unwrap();
         assert!(ring.is_known_complete(s1_new));
         assert!(!ring.is_known_complete(s2_old));
-        assert_eq!(ring.completed_watermark.load(Ordering::Acquire), t3);
     }
 }

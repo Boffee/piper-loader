@@ -492,7 +492,7 @@ def use_block(
     if pool is None:
         yield
         return
-    with pool.enter_module(module, plan=loader._adapter_plan, prefetch_modules=prefetch_modules):
+    with pool.enter_module(module, prefetch_modules=prefetch_modules):
         yield
 
 
@@ -545,7 +545,6 @@ def stream_blocks[T: nn.Module](
                 )
                 with pool.enter_block(
                     block,
-                    plan=loader._adapter_plan,
                     prefetch_blocks=prefetch_blocks,
                     host_prefetch_blocks=future_streamed,
                     host_prefetch_start=future_cursor,

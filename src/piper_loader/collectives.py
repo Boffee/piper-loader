@@ -95,26 +95,15 @@ def _try_enable_full_mesh_p2p(
     device_ids: Sequence[int],
 ) -> tuple[bool, str | None]:
     """Probe and enable symmetric P2P peer access across every distinct ordered device pair."""
-    for source_device in device_ids:
-        for destination_device in device_ids:
-            if source_device == destination_device:
-                continue
-            if not runtime.can_access_peer(source_device, destination_device):
-                return (
-                    False,
-                    f"GPU {source_device} cannot directly access peer GPU {destination_device}",
-                )
-    for source_device in device_ids:
-        for destination_device in device_ids:
-            if source_device == destination_device:
-                continue
-            try:
-                runtime.enable_peer_access(source_device, destination_device)
-            except RuntimeError as error:
-                return (
-                    False,
-                    f"enabling P2P from GPU {source_device} to GPU {destination_device} failed: {error}",
-                )
+    pairs = [(src, dst) for src in device_ids for dst in device_ids if src != dst]
+    for src, dst in pairs:
+        if not runtime.can_access_peer(src, dst):
+            return False, f"GPU {src} cannot directly access peer GPU {dst}"
+    for src, dst in pairs:
+        try:
+            runtime.enable_peer_access(src, dst)
+        except RuntimeError as error:
+            return False, f"enabling P2P from GPU {src} to GPU {dst} failed: {error}"
     return True, None
 
 
@@ -224,14 +213,11 @@ def _allocate_mapped_host_buffers(
             for _ in device_ids:
                 host_data.append(runtime.allocate_mapped_host(specs.data_bytes_per_rank))
                 host_flags.append(runtime.allocate_mapped_host(specs.flag_bytes_per_rank))
-        data_pointers_per_rank = [
-            [pack_u64_to_i64(buffer.get_device_pointer(device_id)) for buffer in host_data]
-            for device_id in device_ids
-        ]
-        flag_pointers_per_rank = [
-            [pack_u64_to_i64(buffer.get_device_pointer(device_id)) for buffer in host_flags]
-            for device_id in device_ids
-        ]
+        def _pack_pointers(buffers: Sequence[_core.MappedHostBuffer]) -> list[list[int]]:
+            return [[pack_u64_to_i64(buf.get_device_pointer(did)) for buf in buffers] for did in device_ids]
+
+        data_pointers_per_rank = _pack_pointers(host_data)
+        flag_pointers_per_rank = _pack_pointers(host_flags)
     except BaseException:
         _close_host_buffers((*host_data, *host_flags))
         raise

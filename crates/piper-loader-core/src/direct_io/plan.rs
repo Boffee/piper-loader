@@ -77,32 +77,27 @@ pub(super) fn validate_disjoint_buffer_ranges(
     ranges: &mut [(u32, usize, usize)],
     label: &str,
 ) -> Result<()> {
-    if ranges.len() > 1 {
-        ranges.sort_unstable_by_key(|&(buffer, start, _)| (buffer, start));
-        for pair in ranges.windows(2) {
-            if pair[0].0 == pair[1].0 && pair[0].2 > pair[1].1 {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "overlapping destination ranges in {label}: buf {} [{}..{}) and [{}..{})",
-                    pair[0].0, pair[0].1, pair[0].2, pair[1].1, pair[1].2
-                )));
-            }
-        }
+    ranges.sort_unstable_by_key(|&(buffer, start, _)| (buffer, start));
+    if let Some(pair) = ranges
+        .windows(2)
+        .find(|p| p[0].0 == p[1].0 && p[0].2 > p[1].1)
+    {
+        return Err(LoaderError::InvalidArgument(format!(
+            "overlapping destination ranges in {label}: buf {} [{}..{}) and [{}..{})",
+            pair[0].0, pair[0].1, pair[0].2, pair[1].1, pair[1].2
+        )));
     }
     Ok(())
 }
 
 /// Reject overlapping `[start..end)` destination ranges before parallel or GPU writes.
 pub(crate) fn validate_disjoint_ranges(ranges: &mut [(usize, usize)], label: &str) -> Result<()> {
-    if ranges.len() > 1 {
-        ranges.sort_unstable_by_key(|&(start, _)| start);
-        for pair in ranges.windows(2) {
-            if pair[0].1 > pair[1].0 {
-                return Err(LoaderError::InvalidArgument(format!(
-                    "overlapping destination ranges in {label}: [{}..{}) and [{}..{})",
-                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
-                )));
-            }
-        }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    if let Some(pair) = ranges.windows(2).find(|p| p[0].1 > p[1].0) {
+        return Err(LoaderError::InvalidArgument(format!(
+            "overlapping destination ranges in {label}: [{}..{}) and [{}..{})",
+            pair[0].0, pair[0].1, pair[1].0, pair[1].1
+        )));
     }
     Ok(())
 }
@@ -216,24 +211,6 @@ pub(crate) fn plan_read_operations(
         }
         let run_end_idx = index;
         let run_bytes = run_aligned_end - run_aligned_start;
-
-        if run_bytes <= max_op_u64 {
-            let span_start = planned_spans.len();
-            let mut max_end = run_aligned_start;
-            for j in run_start_idx..run_end_idx {
-                planned_spans.push(spans[j]);
-                max_end = max_end.max(bounds[j].0);
-            }
-            operations.push(ReadOperation {
-                file_index,
-                aligned_start: run_aligned_start,
-                aligned_bytes: run_bytes as usize,
-                needed_end: (max_end - run_aligned_start) as usize,
-                span_start,
-                span_end: planned_spans.len(),
-            });
-            continue;
-        }
 
         // Balanced-partition `[run_aligned_start..run_aligned_end)` into `num_chunks` strictly
         // disjoint aligned slices `<= max_op`, clipping any straddling spans cleanly.

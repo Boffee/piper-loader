@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
 
 import torch
 
@@ -281,34 +280,6 @@ class HostStore:
                 f"runtime; got {device!r}."
             )
         return device_id
-
-    @overload
-    def _transfer_batch_to_gpu(
-        self,
-        entry_ids: Sequence[int],
-        destination_gpu_pointers: Sequence[int],
-        *,
-        stream: int,
-        device: torch.device | str | int | None = None,
-        pinned_only: Literal[False] = False,
-        guard: _core.EntryGuard | None = None,
-        keep_alive: Sequence[object] | None = None,
-        synchronize: bool = False,
-    ) -> int: ...
-
-    @overload
-    def _transfer_batch_to_gpu(
-        self,
-        entry_ids: Sequence[int],
-        destination_gpu_pointers: Sequence[int],
-        *,
-        stream: int,
-        device: torch.device | str | int | None = None,
-        pinned_only: bool = ...,
-        guard: _core.EntryGuard | None = None,
-        keep_alive: Sequence[object] | None = None,
-        synchronize: bool = False,
-    ) -> int | None: ...
 
     def _transfer_batch_to_gpu(
         self,
