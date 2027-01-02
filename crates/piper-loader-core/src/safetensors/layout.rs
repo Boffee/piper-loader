@@ -153,7 +153,6 @@ pub struct FileSegment {
 pub(super) fn coalesce_segments(
     segments: Vec<FileSegment>,
     fallback_fingerprint: Arc<FileFingerprint>,
-    fallback_offset: u64,
 ) -> Arc<[FileSegment]> {
     let mut merged: Vec<FileSegment> = Vec::with_capacity(segments.len());
     for segment in segments {
@@ -181,9 +180,7 @@ pub(super) fn coalesce_segments(
     if merged.is_empty() {
         Arc::from([FileSegment {
             fingerprint: fallback_fingerprint,
-            layout: SliceLayout::Contiguous {
-                offset: fallback_offset,
-            },
+            layout: SliceLayout::Contiguous { offset: 0 },
             nbytes: 0,
         }])
     } else {
@@ -191,11 +188,14 @@ pub(super) fn coalesce_segments(
     }
 }
 
-fn slice_single_layout_contiguous(
+pub(super) fn slice_single_layout_contiguous(
     layout: &SliceLayout,
     start_bytes: u64,
     size_bytes: u64,
 ) -> Result<SliceLayout> {
+    if size_bytes == 0 {
+        return Ok(SliceLayout::Contiguous { offset: 0 });
+    }
     match layout {
         SliceLayout::Contiguous { offset } => Ok(SliceLayout::Contiguous {
             offset: add_u64(*offset, start_bytes)?,
@@ -206,54 +206,95 @@ fn slice_single_layout_contiguous(
             stride_bytes,
             ..
         } => {
-            if size_bytes == 0 {
-                Ok(SliceLayout::Contiguous { offset: *offset })
-            } else {
-                let chunk_bytes_u64 = *chunk_bytes as u64;
-                if chunk_bytes_u64 == 0
-                    || !start_bytes.is_multiple_of(chunk_bytes_u64)
-                    || !size_bytes.is_multiple_of(chunk_bytes_u64)
-                {
-                    return Err(LoaderError::InvalidArgument(
-                        "cannot slice across non-contiguous strided chunk boundaries".into(),
+            let chunk_bytes_u64 = *chunk_bytes as u64;
+            if chunk_bytes_u64 == 0
+                || !start_bytes.is_multiple_of(chunk_bytes_u64)
+                || !size_bytes.is_multiple_of(chunk_bytes_u64)
+            {
+                return Err(LoaderError::InvalidArgument(
+                    "cannot slice across non-contiguous strided chunk boundaries".into(),
+                ));
+            }
+            let new_offset = add_u64(
+                *offset,
+                multiply_u64(start_bytes / chunk_bytes_u64, *stride_bytes)?,
+            )?;
+            Ok(SliceLayout::build_strided_2d(
+                new_offset,
+                *chunk_bytes,
+                *stride_bytes,
+                to_usize(size_bytes / chunk_bytes_u64)?,
+            ))
+        }
+        SliceLayout::Gather { spans } => {
+            let mut position = 0u64;
+            let end_bytes = add_u64(start_bytes, size_bytes)?;
+            let mut out = Vec::new();
+            for &(span_offset, span_bytes) in spans.iter() {
+                let span_end = add_u64(position, span_bytes as u64)?;
+                if span_end > start_bytes && position < end_bytes {
+                    let overlap_start = start_bytes.max(position);
+                    let overlap_end = end_bytes.min(span_end);
+                    out.push((
+                        add_u64(span_offset, overlap_start - position)?,
+                        to_usize(overlap_end - overlap_start)?,
                     ));
                 }
+                position = span_end;
+            }
+            Ok(SliceLayout::gather(0, out))
+        }
+    }
+}
+
+pub(super) fn slice_single_layout_strided(
+    layout: &SliceLayout,
+    segment_offset: u64,
+    chunk_bytes: usize,
+    stride_bytes: u64,
+    num_chunks: usize,
+    shape: &[usize],
+) -> Result<SliceLayout> {
+    let chunk_bytes_u64 = chunk_bytes as u64;
+    match layout {
+        SliceLayout::Contiguous { offset } => Ok(SliceLayout::build_strided_2d(
+            add_u64(*offset, segment_offset)?,
+            chunk_bytes,
+            stride_bytes,
+            num_chunks,
+        )),
+        SliceLayout::Strided2D {
+            offset: base_offset,
+            chunk_bytes: base_chunk,
+            stride_bytes: base_stride,
+            ..
+        } => {
+            let base_chunk_u64 = *base_chunk as u64;
+            if base_chunk_u64 > 0
+                && stride_bytes == base_chunk_u64
+                && add_u64(segment_offset % base_chunk_u64, chunk_bytes_u64)? <= base_chunk_u64
+            {
+                let base_row = segment_offset / base_chunk_u64;
+                let inner_offset = segment_offset % base_chunk_u64;
                 let new_offset = add_u64(
-                    *offset,
-                    multiply_u64(start_bytes / chunk_bytes_u64, *stride_bytes)?,
+                    add_u64(*base_offset, multiply_u64(base_row, *base_stride)?)?,
+                    inner_offset,
                 )?;
                 Ok(SliceLayout::build_strided_2d(
                     new_offset,
-                    *chunk_bytes,
-                    *stride_bytes,
-                    to_usize(size_bytes / chunk_bytes_u64)?,
+                    chunk_bytes,
+                    *base_stride,
+                    num_chunks,
                 ))
-            }
-        }
-        SliceLayout::Gather { spans } => {
-            if size_bytes == 0 {
-                Ok(SliceLayout::Contiguous {
-                    offset: layout.first_offset(),
-                })
             } else {
-                let mut position = 0u64;
-                let end_bytes = add_u64(start_bytes, size_bytes)?;
-                let mut out = Vec::new();
-                for &(span_offset, span_bytes) in spans.iter() {
-                    let span_end = add_u64(position, span_bytes as u64)?;
-                    if span_end > start_bytes && position < end_bytes {
-                        let overlap_start = start_bytes.max(position);
-                        let overlap_end = end_bytes.min(span_end);
-                        out.push((
-                            add_u64(span_offset, overlap_start - position)?,
-                            to_usize(overlap_end - overlap_start)?,
-                        ));
-                    }
-                    position = span_end;
-                }
-                Ok(SliceLayout::gather(layout.first_offset(), out))
+                Err(LoaderError::InvalidArgument(format!(
+                    "cannot strided-slice non-contiguous slice whose shape {shape:?} does not align with its chunks"
+                )))
             }
         }
+        SliceLayout::Gather { .. } => Err(LoaderError::InvalidArgument(format!(
+            "cannot strided-slice non-contiguous slice whose shape {shape:?} does not align with its chunks"
+        ))),
     }
 }
 

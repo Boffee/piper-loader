@@ -112,6 +112,32 @@ pub trait GpuRuntime: Send + Sync {
     /// in-flight GPU reads or writes.
     unsafe fn free_mapped_host(&self, pointer: *mut u8, size_bytes: usize) -> Result<()>;
 
+    /// Pin a live page-aligned host allocation via backend host registration.
+    ///
+    /// Returns `Ok(true)` if the allocation was mapped for zero-copy GPU access, or `Ok(false)`
+    /// if it was registered for portable DMA only.
+    ///
+    /// # Safety
+    /// `[pointer, pointer + size_bytes)` must be a live page-aligned host allocation that outlives
+    /// the registration until `unregister_host`.
+    unsafe fn register_host(&self, _pointer: *mut u8, _size_bytes: usize) -> Result<bool> {
+        Err(LoaderError::Gpu(format!(
+            "{:?} backend does not support register_host",
+            self.backend()
+        )))
+    }
+
+    /// Unregister a host allocation previously registered by this runtime.
+    ///
+    /// # Safety
+    /// `pointer` must have been registered on this runtime and have no in-flight DMA or GPU access.
+    unsafe fn unregister_host(&self, _pointer: *mut u8) -> Result<()> {
+        Err(LoaderError::Gpu(format!(
+            "{:?} backend does not support unregister_host",
+            self.backend()
+        )))
+    }
+
     /// Resolve the device virtual address for a mapped pinned host buffer on `device_id`.
     /// Restores the calling thread's active device on exit.
     ///
@@ -134,6 +160,44 @@ struct MappedPointer(NonNull<u8>);
 // `MappedHostBuffer` and serialized behind its internal `Mutex`.
 unsafe impl Send for MappedPointer {}
 
+/// Allocate `size_bytes` zero-initialized bytes of mapped pinned host memory verified to be
+/// non-null and `alignment`-byte aligned, capturing the allocating thread's active GPU device
+/// for cross-thread teardown.
+pub(super) fn allocate_zeroed_mapped_host(
+    runtime: &dyn GpuRuntime,
+    size_bytes: usize,
+    alignment: usize,
+) -> Result<(NonNull<u8>, Option<i32>)> {
+    debug_assert!(alignment.is_power_of_two());
+    if size_bytes == 0 || size_bytes > isize::MAX as usize {
+        return Err(LoaderError::InvalidArgument(format!(
+            "MappedHostBuffer size_bytes must be in 1..={}, got {size_bytes}",
+            isize::MAX
+        )));
+    }
+    // SAFETY: `size_bytes` is in `1..=isize::MAX`; the runtime allocates an owned mapped host
+    // buffer of at least `size_bytes` bytes or returns an error.
+    let raw = unsafe { runtime.allocate_mapped_host(size_bytes)? };
+    let Some(non_null) = NonNull::new(raw) else {
+        return Err(LoaderError::Gpu(
+            "allocate_mapped_host returned null".into(),
+        ));
+    };
+    if !(raw as usize).is_multiple_of(alignment) {
+        // SAFETY: `raw` was just returned by `runtime.allocate_mapped_host(size_bytes)` and has
+        // never been exposed to any GPU stream, so freeing it immediately is exclusive and leak-free.
+        let _ = unsafe { runtime.free_mapped_host(raw, size_bytes) };
+        return Err(LoaderError::Gpu(format!(
+            "allocate_mapped_host pointer {:#x} is not {alignment}-byte aligned",
+            raw as usize
+        )));
+    }
+    // SAFETY: `raw` is non-null, `alignment`-byte aligned, exclusively owned here, and valid for
+    // writes of `size_bytes <= isize::MAX` bytes.
+    unsafe { std::ptr::write_bytes(raw, 0, size_bytes) };
+    Ok((non_null, runtime.get_device().ok()))
+}
+
 /// RAII handle for a portable, GPU-mapped pinned host buffer.
 ///
 /// Frees the underlying allocation automatically on [`MappedHostBuffer::close`] or [`Drop`].
@@ -142,6 +206,7 @@ unsafe impl Send for MappedPointer {}
 /// synchronize every GPU device that touched this buffer before closing or dropping it.
 pub struct MappedHostBuffer {
     runtime: Arc<dyn GpuRuntime>,
+    device_id: Option<i32>,
     host_pointer: Mutex<Option<MappedPointer>>,
     size_bytes: usize,
 }
@@ -149,34 +214,11 @@ pub struct MappedHostBuffer {
 impl MappedHostBuffer {
     /// Allocate `size_bytes` zero-initialized bytes of mapped pinned host memory.
     pub fn allocate(runtime: Arc<dyn GpuRuntime>, size_bytes: usize) -> Result<Self> {
-        if size_bytes == 0 || size_bytes > isize::MAX as usize {
-            return Err(LoaderError::InvalidArgument(format!(
-                "MappedHostBuffer size_bytes must be in 1..={}, got {size_bytes}",
-                isize::MAX
-            )));
-        }
-        // SAFETY: `size_bytes` is in `1..=isize::MAX`; the runtime allocates an owned mapped host
-        // buffer of at least `size_bytes` bytes or returns an error.
-        let raw = unsafe { runtime.allocate_mapped_host(size_bytes)? };
-        let Some(non_null) = NonNull::new(raw) else {
-            return Err(LoaderError::Gpu(
-                "allocate_mapped_host returned null".into(),
-            ));
-        };
-        if ((raw as usize) & (MAPPED_HOST_ALIGNMENT - 1)) != 0 {
-            // SAFETY: `raw` was just returned by `runtime.allocate_mapped_host(size_bytes)` and has never
-            // been exposed to any GPU stream, so freeing it immediately is exclusive and leak-free.
-            let _ = unsafe { runtime.free_mapped_host(raw, size_bytes) };
-            return Err(LoaderError::Gpu(format!(
-                "allocate_mapped_host pointer {:#x} is not {}-byte aligned",
-                raw as usize, MAPPED_HOST_ALIGNMENT
-            )));
-        }
-        // SAFETY: `raw` is non-null, 128-byte aligned, exclusively owned by this constructor
-        // prior to returning `Self`, and valid for writes of `size_bytes <= isize::MAX` bytes.
-        unsafe { std::ptr::write_bytes(raw, 0, size_bytes) };
+        let (non_null, device_id) =
+            allocate_zeroed_mapped_host(runtime.as_ref(), size_bytes, MAPPED_HOST_ALIGNMENT)?;
         Ok(Self {
             runtime,
+            device_id,
             host_pointer: Mutex::new(Some(MappedPointer(non_null))),
             size_bytes,
         })
@@ -246,6 +288,7 @@ impl MappedHostBuffer {
         let Some(host) = guard.take() else {
             return Ok(());
         };
+        let _device = DeviceGuard::enter_optional(self.runtime.as_ref(), self.device_id).ok();
         // SAFETY: Holding `self.host_pointer` while transitioning to `None` guarantees `host`
         // (allocated by `self.runtime.allocate_mapped_host(self.size_bytes)`) is freed at most once
         // after no concurrent `zero()` or `get_device_pointer()` can access it.

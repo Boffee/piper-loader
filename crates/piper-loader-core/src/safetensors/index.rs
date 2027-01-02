@@ -158,13 +158,13 @@ impl SafetensorsIndex {
         let mut tensors = BTreeMap::new();
         for (key, shard_relative) in key_to_shard {
             let shard_index = shard_to_index[&shard_relative];
-            let slice = all_shard_tensors[shard_index].get(&key).ok_or_else(|| {
+            let tensor = all_shard_tensors[shard_index].remove(&key).ok_or_else(|| {
                 LoaderError::Checkpoint(format!(
                     "tensor {key:?} listed in index weight_map is missing from shard {:?}",
                     shard_relative.display()
                 ))
             })?;
-            tensors.insert(key, slice.clone());
+            tensors.insert(key, tensor);
         }
 
         Ok(Self {
@@ -187,6 +187,12 @@ impl SafetensorsIndex {
 
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.tensors.keys().map(String::as_str)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &FileTensor)> {
+        self.tensors
+            .iter()
+            .map(|(key, tensor)| (key.as_str(), tensor))
     }
 
     #[must_use]

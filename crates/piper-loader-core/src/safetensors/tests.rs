@@ -656,3 +656,159 @@ fn cat_chained_dim1_narrow_and_strided_overlap_rejection() {
         Err(LoaderError::InvalidArgument(_))
     ));
 }
+
+#[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
+#[test]
+fn unaligned_multi_shard_strided_narrow_produces_o_segments_not_o_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    // 126 rows × 16 bytes = 2016 bytes split across 2 shards at unaligned byte boundary 1005
+    // (row 62 spans [992, 1008), crossing shard 0 [0, 1005) into shard 1 [1005, 2016)).
+    let full: Vec<u8> = (0..2016usize)
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xFF) as u8)
+        .collect();
+    let p0 = dir.path().join("s0.safetensors");
+    let p1 = dir.path().join("s1.safetensors");
+    write_test_safetensors(&p0, &[("a", "U8", &[1005], &full[..1005])]);
+    write_test_safetensors(&p1, &[("b", "U8", &[1011], &full[1005..])]);
+
+    let idx0 = SafetensorsIndex::open(&p0, false).unwrap();
+    let idx1 = SafetensorsIndex::open(&p1, false).unwrap();
+    let combined = FileTensor::cat(&[idx0.get("a").unwrap(), idx1.get("b").unwrap()], 0)
+        .unwrap()
+        .reshape(&[126, 16])
+        .unwrap();
+
+    // Narrow columns [3..12) across 126 rows: row 62's slice [995, 1004) stays in shard 0,
+    // while narrowing [6..15) makes row 62's slice [998, 1007) straddle the shard boundary!
+    for (col_start, col_len) in [(3usize, 9usize), (6, 9), (0, 13), (12, 4)] {
+        let narrowed = combined.narrow(1, col_start, col_len).unwrap();
+        assert_eq!(narrowed.shape, vec![126, col_len]);
+        assert!(
+            narrowed.segments.len() <= 6,
+            "expected O(segments) output segments for col [{col_start}..{}), got {}",
+            col_start + col_len,
+            narrowed.segments.len()
+        );
+        let mut expected = Vec::with_capacity(126 * col_len);
+        for row in 0..126 {
+            let base = row * 16;
+            expected.extend_from_slice(&full[base + col_start..base + col_start + col_len]);
+        }
+        assert_eq!(narrowed.read_bytes().unwrap(), expected);
+    }
+
+    // Also test a 3-shard split where a tiny middle shard lies completely inside a single row chunk
+    // OR completely inside the skipped gap between chunks.
+    let p_a = dir.path().join("tiny_a.safetensors");
+    let p_b = dir.path().join("tiny_b.safetensors");
+    let p_c = dir.path().join("tiny_c.safetensors");
+    // Row 0 = [0..16), gap/cols: narrow(1, 2, 6) takes [2..8), [18..24), ...
+    // Put tiny shard b at [4..6) (inside row 0's kept chunk) and test both kept and gap hits.
+    write_test_safetensors(&p_a, &[("a", "U8", &[4], &full[..4])]);
+    write_test_safetensors(&p_b, &[("b", "U8", &[2], &full[4..6])]);
+    write_test_safetensors(&p_c, &[("c", "U8", &[2010], &full[6..])]);
+    let ia = SafetensorsIndex::open(&p_a, false).unwrap();
+    let ib = SafetensorsIndex::open(&p_b, false).unwrap();
+    let ic = SafetensorsIndex::open(&p_c, false).unwrap();
+    let three = FileTensor::cat(
+        &[
+            ia.get("a").unwrap(),
+            ib.get("b").unwrap(),
+            ic.get("c").unwrap(),
+        ],
+        0,
+    )
+    .unwrap()
+    .reshape(&[126, 16])
+    .unwrap();
+
+    // Case 1: tiny_b [4..6) lies completely inside row 0's kept chunk [2..8).
+    let in_chunk = three.narrow(1, 2, 6).unwrap();
+    assert!(in_chunk.segments.len() <= 9);
+    let mut exp_in = Vec::with_capacity(126 * 6);
+    for row in 0..126 {
+        exp_in.extend_from_slice(&full[row * 16 + 2..row * 16 + 8]);
+    }
+    assert_eq!(in_chunk.read_bytes().unwrap(), exp_in);
+
+    // Case 2: tiny_b [4..6) lies completely inside the skipped gap for cols [8..14).
+    let in_gap = three.narrow(1, 8, 6).unwrap();
+    assert!(in_gap.segments.len() <= 9);
+    let mut exp_gap = Vec::with_capacity(126 * 6);
+    for row in 0..126 {
+        exp_gap.extend_from_slice(&full[row * 16 + 8..row * 16 + 14]);
+    }
+    assert_eq!(in_gap.read_bytes().unwrap(), exp_gap);
+}
+
+#[cfg_attr(miri, ignore = "opens safetensors files with O_NONBLOCK")]
+#[test]
+fn file_tensor_unbind_strided_delegation_and_index_iter() {
+    let dir = tempfile::tempdir().unwrap();
+    let s0 = dir.path().join("s0.safetensors");
+    let s1 = dir.path().join("s1.safetensors");
+    let payload: Vec<u8> = (0u8..24).collect();
+    write_test_safetensors(&s0, &[("w", "U8", &[2, 3, 4], &payload)]);
+    write_test_safetensors(&s1, &[("v", "U8", &[4], &[10, 20, 30, 40])]);
+    let idx_path = dir.path().join("model.safetensors.index.json");
+    std::fs::write(
+        &idx_path,
+        serde_json::json!({
+            "weight_map": {
+                "w": "s0.safetensors",
+                "v": "s1.safetensors"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let idx = SafetensorsIndex::open(&idx_path, false).unwrap();
+    let items: Vec<(&str, &FileTensor)> = idx.iter().collect();
+    assert_eq!(
+        items.iter().map(|&(k, _)| k).collect::<Vec<_>>(),
+        vec!["v", "w"]
+    );
+    assert_eq!(items[0].1, idx.get("v").unwrap());
+    assert_eq!(items[1].1, idx.get("w").unwrap());
+
+    let w = idx.get("w").unwrap();
+    // Unbind dim=0 -> 2 contiguous [3, 4] tensors.
+    let u0 = w.unbind(0).unwrap();
+    assert_eq!(u0.len(), 2);
+    assert_eq!(u0[0].shape, vec![3, 4]);
+    assert_eq!(u0[0].read_bytes().unwrap(), payload[..12]);
+    assert_eq!(u0[1].read_bytes().unwrap(), payload[12..]);
+
+    // Unbind negative dim=-1 -> 4 strided [2, 3] tensors.
+    let u_last = w.unbind(-1).unwrap();
+    assert_eq!(u_last.len(), 4);
+    for (col, part) in u_last.iter().enumerate() {
+        assert_eq!(part.shape, vec![2, 3]);
+        let expected: Vec<u8> = (0..6).map(|r| payload[r * 4 + col]).collect();
+        assert_eq!(part.read_bytes().unwrap(), expected);
+    }
+
+    // 1-D unbind -> 0-D scalar tensors; unbinding a 0-D scalar errors.
+    let v = idx.get("v").unwrap();
+    let scalars = v.unbind(0).unwrap();
+    assert_eq!(scalars.len(), 4);
+    assert_eq!(scalars[2].shape, Vec::<usize>::new());
+    assert_eq!(scalars[2].read_bytes().unwrap(), vec![30]);
+    assert!(scalars[0].unbind(0).is_err());
+
+    // Empty dim unbind returns empty Vec; empty narrow produces canonical offset 0.
+    let empty = w.narrow(0, 0, 0).unwrap();
+    assert_eq!(empty.offset(), 0);
+    assert!(empty.unbind(0).unwrap().is_empty());
+    assert_eq!(empty.unbind(1).unwrap().len(), 3);
+
+    // slice_strided_elements delegates single-chunk and unit-stride to contiguous slicing.
+    let single_chunk = w.slice_strided_elements(4, 8, 12, 1, vec![2, 4]).unwrap();
+    assert!(single_chunk.is_contiguous());
+    assert_eq!(single_chunk.read_bytes().unwrap(), payload[4..12]);
+
+    let unit_stride = w.slice_strided_elements(4, 4, 4, 3, vec![3, 4]).unwrap();
+    assert!(unit_stride.is_contiguous());
+    assert_eq!(unit_stride.read_bytes().unwrap(), payload[4..16]);
+}

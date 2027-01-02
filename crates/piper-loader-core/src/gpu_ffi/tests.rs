@@ -77,26 +77,19 @@ fn fake_register_mapped_host_and_fallback() {
     let pointer = buffer.as_mut_ptr();
     // SAFETY: `buffer` is a live allocation on this stack frame; unregistered before return.
     unsafe {
-        assert!(
-            fake.register_mapped_host_raw(pointer, 4096)
-                .expect("mapped")
-        );
+        assert!(fake.register_host(pointer, 4096).expect("mapped"));
         assert_eq!(
             fake.get_mapped_device_pointer(pointer, 0)
                 .expect("device_pointer"),
             pointer as usize
         );
-        fake.unregister_host_raw(pointer).expect("unregister");
+        fake.unregister_host(pointer).expect("unregister");
         assert!(fake.get_mapped_device_pointer(pointer, 0).is_err());
 
         fake.set_fail_register_mapped_host(true);
-        assert!(
-            !fake
-                .register_mapped_host_raw(pointer, 4096)
-                .expect("fallback")
-        );
+        assert!(!fake.register_host(pointer, 4096).expect("fallback"));
         assert!(fake.get_mapped_device_pointer(pointer, 0).is_err());
-        fake.unregister_host_raw(pointer).expect("unregister2");
+        fake.unregister_host(pointer).expect("unregister2");
     }
     assert_eq!(fake.stats().registered_regions, 0);
 }
@@ -317,4 +310,86 @@ fn mapped_host_buffer_concurrent_zero_device_pointer_and_close_is_race_free() {
     }
     assert_eq!(fake.stats().live_mapped_allocations, 0);
     assert_eq!(fake.stats().mapped_allocations, fake.stats().mapped_frees);
+}
+
+#[test]
+fn fake_default_stream_zero_is_isolated_per_device() {
+    let fake = FakeGpuRuntime::new();
+    fake.set_auto_ready(false);
+
+    fake.set_device(0).expect("set device 0");
+    let event0 = fake.create_event().expect("create event 0");
+    fake.record_event(event0, StreamHandle(0))
+        .expect("record event 0 on default stream");
+
+    fake.set_device(1).expect("set device 1");
+    let event1 = fake.create_event().expect("create event 1");
+    fake.record_event(event1, StreamHandle(0))
+        .expect("record event 1 on default stream");
+
+    // Synchronizing default stream on device 0 must only complete device 0's work.
+    fake.set_device(0).expect("switch to device 0");
+    assert!(
+        !fake
+            .is_stream_complete(StreamHandle(0))
+            .expect("query dev0")
+    );
+    fake.synchronize_stream(StreamHandle(0))
+        .expect("sync dev0 default stream");
+    assert!(fake.is_event_complete(event0).expect("event0 complete"));
+    assert!(
+        !fake
+            .is_event_complete(event1)
+            .expect("event1 still pending"),
+        "device 0 default stream sync must not complete device 1's default stream event"
+    );
+    assert!(
+        fake.is_stream_complete(StreamHandle(0))
+            .expect("dev0 stream complete"),
+        "device 0 default stream must report complete even while device 1 has pending work"
+    );
+
+    // Device 1's default stream must still be pending until synchronized on device 1.
+    fake.set_device(1).expect("switch to device 1");
+    assert!(
+        !fake
+            .is_stream_complete(StreamHandle(0))
+            .expect("query dev1"),
+        "device 1 default stream must still be pending"
+    );
+    fake.synchronize_stream(StreamHandle(0))
+        .expect("sync dev1 default stream");
+    assert!(fake.is_event_complete(event1).expect("event1 complete"));
+    assert!(fake.is_stream_complete(StreamHandle(0)).expect("dev1 done"));
+
+    fake.destroy_event(event0).expect("destroy event0");
+    fake.destroy_event(event1).expect("destroy event1");
+}
+
+#[test]
+fn mapped_host_buffer_close_and_drop_restore_allocating_device_context() {
+    let fake = Arc::new(FakeGpuRuntime::new());
+    let runtime: Arc<dyn GpuRuntime> = fake.clone();
+
+    fake.set_device(1).expect("set device 1");
+    let buffer_explicit = MappedHostBuffer::allocate(runtime.clone(), 4096).expect("alloc 1");
+    let buffer_drop = MappedHostBuffer::allocate(runtime, 4096).expect("alloc 2");
+
+    // Closing from a different active device must switch to device 1 for free and restore device 0.
+    fake.set_device(0).expect("set device 0");
+    buffer_explicit.close().expect("close explicit");
+    assert_eq!(fake.last_free_mapped_device(), 1);
+    assert_eq!(fake.get_device().expect("device restored"), 0);
+
+    // Dropping on a separate thread (defaulting to device 0) must also free on device 1.
+    let fake_for_thread = Arc::clone(&fake);
+    std::thread::spawn(move || {
+        fake_for_thread.set_device(2).expect("set thread device 2");
+        drop(buffer_drop);
+        assert_eq!(fake_for_thread.get_device().expect("thread restored"), 2);
+    })
+    .join()
+    .expect("join drop thread");
+    assert_eq!(fake.last_free_mapped_device(), 1);
+    assert_eq!(fake.stats().live_mapped_allocations, 0);
 }
