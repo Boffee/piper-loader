@@ -20,7 +20,7 @@ from ._block_stream import (
     restore_block_meta,
     unwrap_module,
 )
-from ._packing import ParameterTarget, run_best_effort, set_targets
+from ._packing import ParameterTarget, run_best_effort, run_unload, set_targets
 from ._quantized import (
     allocate_quantized_buffers,
     build_meta_active_for_spec,
@@ -549,28 +549,7 @@ class BlockLoader:
                 self._drain_streams()
             return
 
-        quiesced = True
-
-        def _close_mailbox() -> None:
-            nonlocal quiesced
-            assert state.stream_pool is not None
-            try:
-                state.stream_pool.close_mailbox()
-            except BaseException:
-                quiesced = False
-                raise
-
-        def _drain() -> None:
-            nonlocal quiesced
-            try:
-                self._drain_streams()
-            except BaseException:
-                quiesced = False
-                raise
-
         def _clear_state() -> None:
-            if not quiesced:
-                return
             self._state = None
             if self._resident_block is not None:
                 restore_block_meta(self._resident_block)
@@ -579,10 +558,10 @@ class BlockLoader:
             if self.device.type != "meta":
                 self.store._cool_entries(self.collect_all_entry_ids())
 
-        steps: list[Callable[[], object]] = [_drain, _clear_state]
+        sync_steps: list[Callable[[], object]] = [self._drain_streams]
         if state.stream_pool is not None:
-            steps.insert(0, _close_mailbox)
-        run_best_effort(steps)
+            sync_steps.insert(0, state.stream_pool.close_mailbox)
+        run_unload(sync_steps, _clear_state)
 
     def close(self) -> None:
         if self._closed:

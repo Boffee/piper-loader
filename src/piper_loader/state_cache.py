@@ -35,7 +35,7 @@ from ._staging import (
     MailboxHandle,
     compute_mailbox_max_entries,
     compute_mailbox_vram_bytes,
-    is_current_stream_capturing,
+    require_not_capturing,
 )
 from .host_store import GpuRuntime, resolve_default_ram_budgets, resolve_device
 
@@ -459,7 +459,7 @@ class StateCache:
     def load(self, *, max_vram_bytes: int | None = None) -> Self:
         """Allocate VRAM (and `HostMailbox` if offloaded), restoring any preserved host entries."""
         self._require_open("load")
-        self._require_not_capturing("load")
+        require_not_capturing(self.runtime, self.device, "call StateCache.load()")
         budget = None if max_vram_bytes is None else require_nonnegative_int(max_vram_bytes, "max_vram_bytes")
         num_resident: int | None = None
         if budget is not None and budget < self._full_vram_bytes:
@@ -508,10 +508,6 @@ class StateCache:
     def _require_open(self, operation: str) -> None:
         if self._closed:
             raise RuntimeError(f"StateCache is closed; cannot call {operation}().")
-
-    def _require_not_capturing(self, operation: str) -> None:
-        if is_current_stream_capturing(self.runtime, self.device):
-            raise RuntimeError(f"Cannot call StateCache.{operation}() during CUDA/HIP Graph capture.")
 
     def _require_loaded(self, operation: str) -> _LoadedState:
         self._require_open(operation)
@@ -758,7 +754,7 @@ class StateCache:
         with preserved host entries; empty inputs, duplicates, and absent IDs are no-ops.
         """
         self._require_open("delete")
-        self._require_not_capturing("delete")
+        require_not_capturing(self.runtime, self.device, "call StateCache.delete()")
         normalized = _normalize_delete_ids(ids, self._max_entries, self.device)
         if normalized is None:
             return
@@ -790,7 +786,7 @@ class StateCache:
     def reset(self) -> None:
         """Clear logical session state (drains GPU + worker, resets directory/mask, deletes host entries)."""
         self._require_open("reset")
-        self._require_not_capturing("reset")
+        require_not_capturing(self.runtime, self.device, "call StateCache.reset()")
         state = self._state
         if state is not None:
             self._drain_state(state)
@@ -818,7 +814,7 @@ class StateCache:
             if preserve:
                 self._require_open("unload")
             return
-        self._require_not_capturing("unload")
+        require_not_capturing(self.runtime, self.device, "call StateCache.unload()")
         state = self._state
         if state is None:
             if preserve:
@@ -837,7 +833,7 @@ class StateCache:
         """Free all VRAM, `HostMailbox`, and owned host chunks and mark closed (idempotent)."""
         if self._closed:
             return
-        self._require_not_capturing("close")
+        require_not_capturing(self.runtime, self.device, "call StateCache.close()")
         self.unload(preserve=False)
         self._closed = True
 

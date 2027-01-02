@@ -96,6 +96,19 @@ def with_error_suppressed(active: bool) -> contextlib.AbstractContextManager[obj
 
 
 @contextlib.contextmanager
+def with_finish_scope(on_finish: Callable[[bool], object]) -> Generator[None]:
+    """Run `on_finish(exception_active)` on exit, treating `GeneratorExit` as normal close."""
+    exception_active = False
+    try:
+        yield
+    except BaseException as error:
+        exception_active = not isinstance(error, GeneratorExit)
+        raise
+    finally:
+        on_finish(exception_active)
+
+
+@contextlib.contextmanager
 def enter_prefetch_scope[T](
     resolve: Callable[[], T],
     *,
@@ -116,16 +129,14 @@ def enter_prefetch_scope[T](
         taken = True
         return resolve()
 
-    exception_active = False
-    try:
-        yield _take
-    except BaseException:
-        exception_active = True
-        raise
-    finally:
+    def _finish(exception_active: bool) -> None:
+        nonlocal finished
         finished = True
         if on_finish is not None:
             on_finish(exception_active)
+
+    with with_finish_scope(_finish):
+        yield _take
 
 
 def run_best_effort(steps: Iterable[Callable[[], object]]) -> None:
@@ -137,6 +148,28 @@ def run_best_effort(steps: Iterable[Callable[[], object]]) -> None:
         except BaseException as error:  # noqa: BLE001 - collect first error across cleanup steps
             if first_error is None:
                 first_error = error
+    if first_error is not None:
+        raise first_error
+
+
+def run_unload(
+    synchronize_steps: Iterable[Callable[[], object]],
+    on_synchronized: Callable[[], object],
+    *,
+    after: Iterable[Callable[[], object]] = (),
+) -> None:
+    """Run all `synchronize_steps`; invoke `on_synchronized` only if all succeed, then run `after`."""
+    first_error: BaseException | None = None
+    try:
+        run_best_effort(synchronize_steps)
+    except BaseException as error:  # noqa: BLE001 - preserve sync failure and skip state reset
+        first_error = error
+    tail = (on_synchronized, *after) if first_error is None else after
+    try:
+        run_best_effort(tail)
+    except BaseException as error:  # noqa: BLE001 - preserve earlier synchronization error
+        if first_error is None:
+            first_error = error
     if first_error is not None:
         raise first_error
 

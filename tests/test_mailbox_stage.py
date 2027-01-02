@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import weakref
+from collections.abc import Callable, Generator
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,7 @@ import torch
 from piper_kernels.cache import ExchangePlan, HostMailbox, cache_exchange_slabs_, host_mailbox_specs
 
 from piper_loader import GpuRuntime, HostStore, _core, open_checkpoint
-from piper_loader._staging import MailboxHandle
+from piper_loader._staging import MailboxHandle, SlabLayout
 
 from ._helpers import GPU, make_fake_host, save_file, transfer_one
 
@@ -870,7 +871,7 @@ def test_staging_raw_pointer_destination_validation_negative_cases() -> None:
         transfer_tensors(host, (wid,), (good_buf,), device=torch.device("cpu"), stream=0)
         assert torch.equal(good_buf, raw)
 
-        # 2. fetch_slabs / _simulate_fetch_slabs validation.
+        # 2. fetch_slabs validation (applies uniformly to both live GPU and CPU-fake rings).
         raw64 = torch.arange(64, dtype=torch.uint8)
         wid64 = host._register(raw64)
         tag = handle.register_weight_slabs([[wid64]], [64])
@@ -888,11 +889,8 @@ def test_staging_raw_pointer_destination_validation_negative_cases() -> None:
         ):
             with pytest.raises(ValueError, match=match):
                 handle.fetch_slabs((bad_slab,), ids_t, num_ent, tag)
-            assert handle.stager is not None
-            with pytest.raises(ValueError, match=match):
-                handle._simulate_fetch_slabs(handle.stager, (bad_slab,), ids_t, num_ent, tag)
 
-        # 3. fetch_segmented_stage / _simulate_segment_batch validation.
+        # 3. fetch_segmented_stage validation.
         stage = handle.register_segmented_stage(((wid, 0, 192),), 192, 64)
         assert stage is not None
         for bad_seg, match in (
@@ -904,9 +902,44 @@ def test_staging_raw_pointer_destination_validation_negative_cases() -> None:
         ):
             with pytest.raises(ValueError, match=match):
                 handle.fetch_segmented_stage(stage, bad_seg)
-            assert handle.stager is not None
-            with pytest.raises(ValueError, match=match):
-                handle._simulate_segment_batch(handle.stager, bad_seg, stage.control, 0, 3, stage.tag)
+
+        # 4. stage_slabs rejects CPU-fake handles without mutating ring state; _simulate_stage enforces bounds.
+        fake_plan = ExchangePlan(num_ops=torch.tensor([1], dtype=torch.int32), fetch_items=ids1)
+        with pytest.raises(RuntimeError, match="CPU fake HostMailbox"):
+            handle.stage_slabs((torch.zeros((1, 64), dtype=torch.uint8),), fake_plan, tag=tag)
+        assert not handle.has_pending and handle.num_free_rings == 2
+
+        stager = handle.stager
+        assert stager is not None
+        good_slab = torch.zeros((2, 64), dtype=torch.uint8)
+        with pytest.raises(ValueError, match="Slice range"):
+            handle._simulate_stage(stager, (good_slab,), ids1, layout=None, slot_start=0, slice_range=(0, 2), tag=tag)
+        with pytest.raises(ValueError, match="exceed slab rows"):
+            handle._simulate_stage(stager, (good_slab,), ids2, layout=None, slot_start=1, slice_range=(0, 2), tag=tag)
+        with pytest.raises(ValueError, match="per-slab slot_offsets and item_bytes"):
+            handle._simulate_stage(
+                stager,
+                (good_slab,),
+                ids1,
+                layout=SlabLayout((None,), (64,), (torch.tensor([64], dtype=torch.int32),)),
+                slot_start=0,
+                slice_range=(0, 1),
+                tag=tag,
+            )
+        with pytest.raises(ValueError, match="exceeds slab size"):
+            handle._simulate_stage(
+                stager,
+                (torch.zeros((64,), dtype=torch.uint8),),
+                ids1,
+                layout=SlabLayout(
+                    (torch.tensor([32], dtype=torch.int64),),
+                    (64,),
+                    (torch.tensor([64], dtype=torch.int32),),
+                ),
+                slot_start=0,
+                slice_range=(0, 1),
+                tag=tag,
+            )
         host._unregister(wid64)
     finally:
         handle.close()
@@ -1102,3 +1135,52 @@ def test_mailbox_handle_dual_ring_orphan_and_cpu_fake_guard_leak() -> None:
     # Guard was poisoned by PyMailboxStager::finish_close, so unregister_all() leaves entry registered.
     guard.unregister_all()
     assert host_fail._raw.get_entry_bytes(wid_leak) == 64
+
+
+def test_shared_lifecycle_helpers_generator_exit_and_run_unload() -> None:
+    """`with_finish_scope`/`enter_prefetch_scope` treat `GeneratorExit` as normal; `run_unload` guards reset."""
+    from piper_loader._packing import enter_prefetch_scope, run_unload, with_finish_scope
+
+    # 1. `enter_prefetch_scope` passes exception_active=False on GeneratorExit (early break in caller generator).
+    seen_flags: list[bool] = []
+
+    def _gen() -> Generator[Callable[[], int]]:
+        with enter_prefetch_scope(
+            lambda: 42,
+            label="prefetch_test()",
+            take_label="take_test()",
+            on_finish=seen_flags.append,
+        ) as take:
+            yield take
+
+    g = _gen()
+    assert callable(next(g))
+    g.close()
+    assert seen_flags == [False]
+
+    # Real exception still passes exception_active=True.
+    seen_flags.clear()
+    with pytest.raises(ValueError, match="boom"), with_finish_scope(seen_flags.append):
+        raise ValueError("boom")
+    assert seen_flags == [True]
+
+    # 2. `run_unload` runs all synchronize_steps and `after`, skipping `on_synchronized` on any failure.
+    events: list[str] = []
+    with pytest.raises(RuntimeError, match="sync1"):
+        run_unload(
+            (
+                lambda: (_ for _ in ()).throw(RuntimeError("sync1")),
+                lambda: events.append("sync2"),
+            ),
+            lambda: events.append("reset"),
+            after=(lambda: events.append("after"),),
+        )
+    assert events == ["sync2", "after"]
+
+    events.clear()
+    run_unload(
+        (lambda: events.append("sync1"), lambda: events.append("sync2")),
+        lambda: events.append("reset"),
+        after=(lambda: events.append("after"),),
+    )
+    assert events == ["sync1", "sync2", "reset", "after"]

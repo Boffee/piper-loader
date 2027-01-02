@@ -27,23 +27,28 @@ def _validate_frozen_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.detach().contiguous()
 
 
-def _validate_destination_tensor(
-    destination: torch.Tensor, expected_device: str, operation: str
+def validate_destination_tensor(
+    destination: torch.Tensor,
+    expected_device: torch.device,
+    label: str,
+    *,
+    require_uint8: bool = False,
 ) -> None:
+    """Validate that `destination` is a contiguous non-grad tensor within its backing storage."""
     if not isinstance(destination, torch.Tensor):
-        raise TypeError(f"{operation} destination must be a torch.Tensor; got {type(destination).__name__}.")
-    if destination.device.type != expected_device:
-        raise ValueError(
-            f"{operation} destination must live on {expected_device}; got {destination.device}."
-        )
+        raise TypeError(f"{label} must be a torch.Tensor; got {type(destination).__name__}.")
+    if destination.device != expected_device:
+        raise ValueError(f"{label} must live on {expected_device}; got {destination.device}.")
+    if require_uint8 and destination.dtype is not torch.uint8:
+        raise ValueError(f"{label} must have dtype torch.uint8; got {destination.dtype}.")
     if destination.requires_grad:
-        raise ValueError(f"{operation} destination must not require gradients.")
+        raise ValueError(f"{label} must not require gradients.")
     if not destination.is_contiguous():
-        raise ValueError(f"{operation} destination must be contiguous.")
+        raise ValueError(f"{label} must be contiguous.")
     nbytes = int(destination.nbytes)
     storage_end = destination.storage_offset() * destination.element_size() + nbytes
     if nbytes > 0 and storage_end > destination.untyped_storage().nbytes():
-        raise ValueError(f"{operation} destination exceeds backing storage size.")
+        raise ValueError(f"{label} exceeds backing storage size.")
 
 
 def copy_tensor_bytes(tensor: torch.Tensor) -> bytes:
@@ -246,7 +251,7 @@ class HostStore:
         destination_offsets: Sequence[int],
     ) -> None:
         """Read registered entries into a contiguous, initialized CPU `destination` tensor."""
-        _validate_destination_tensor(destination, "cpu", "read_cpu_region")
+        validate_destination_tensor(destination, torch.device("cpu"), "read_cpu_region destination")
         self._raw.read_cpu_region(
             entry_ids,
             destination_offsets,

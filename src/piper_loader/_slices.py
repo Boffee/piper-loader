@@ -18,6 +18,7 @@ from ._packing import (
     enter_prefetch_scope,
     require_positive_int,
     run_best_effort,
+    run_unload,
     set_targets,
     synchronize_if_live_cuda,
 )
@@ -520,37 +521,16 @@ class SliceLoader:
         if state is None:
             return
 
-        quiesced = True
-
-        def _close_offload() -> None:
-            nonlocal quiesced
-            assert state.offload is not None
-            try:
-                state.offload.close()
-            except BaseException:
-                quiesced = False
-                raise
-
-        def _sync_streams() -> None:
-            nonlocal quiesced
-            try:
-                self._synchronize_cuda_streams(state)
-            except BaseException:
-                quiesced = False
-                raise
-
         def _reset_state() -> None:
-            if not quiesced:
-                return
             self._state = None
             self._restore_meta()
             if cool and not self._closed and self.device.type != "meta":
                 self.store._cool_entries(self.collect_all_entry_ids())
 
-        steps: list[Callable[[], object]] = [_sync_streams, _reset_state]
+        sync_steps: list[Callable[[], object]] = [lambda: self._synchronize_cuda_streams(state)]
         if state.offload is not None:
-            steps.insert(0, _close_offload)
-        run_best_effort(steps)
+            sync_steps.insert(0, state.offload.close)
+        run_unload(sync_steps, _reset_state)
 
     def close(self) -> None:
         if self._closed:
@@ -579,27 +559,17 @@ class SliceLoader:
         if self._active_stream is not None:
             raise RuntimeError(f"Cannot nest {label} while {self._active_stream} is active.")
         self._active_stream = label
-        capturing = False
-        entering_stream: torch.cuda.Stream | None = None
-        runtime = state.offload
-        exception_active = False
         try:
             views = self.get_views(span)
-            if runtime is not None:
-                capturing = is_current_stream_capturing(self.store.runtime, self.device)
-                entering_stream = runtime.stream_tracker.enter(capturing=capturing)
-            yield views, runtime, capturing, entering_stream
-        except BaseException as exc:
-            exception_active = not isinstance(exc, GeneratorExit)
-            raise
+            runtime = state.offload
+            if runtime is None:
+                yield views, None, False, None
+                return
+            capturing = is_current_stream_capturing(self.store.runtime, self.device)
+            with runtime.stream_tracker.open_scope(capturing=capturing) as entering_stream:
+                yield views, runtime, capturing, entering_stream
         finally:
-            try:
-                if runtime is not None:
-                    runtime.stream_tracker.finish(
-                        entering_stream, capturing=capturing, exception_active=exception_active
-                    )
-            finally:
-                self._active_stream = None
+            self._active_stream = None
 
     def stream_slices(
         self, span: SliceModuleSpan, ids: torch.Tensor, *, promote: bool = True
